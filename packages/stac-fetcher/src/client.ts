@@ -75,11 +75,21 @@ export async function fetchSatelliteMetadata(options: FetchOptions, config: Stac
 }
 
 export function findBandAsset(scene: SatelliteScene, band: SpectralBand): SatelliteAsset {
-  const commonNames = band === 'red' ? new Set(['red', 'b04']) : new Set(['nir', 'b08']);
+  const commonNames = band === 'red'
+    ? new Set(['red', 'b04'])
+    : band === 'nir'
+      ? new Set(['nir', 'b08'])
+      : new Set(['rededge', 'red-edge', 'red_edge', 'b05']);
   for (const [key, asset] of Object.entries(scene.assets)) {
     const keyName = key.toLowerCase();
     const metadataMatch = asset.bands?.some((item) => item.commonName !== undefined && commonNames.has(item.commonName.toLowerCase()) || item.name !== undefined && commonNames.has(item.name.toLowerCase()));
     if (metadataMatch || commonNames.has(keyName)) return asset;
+  }
+  if (band === 'redEdge') {
+    for (const [key, asset] of Object.entries(scene.assets)) {
+      const keyName = key.toLowerCase();
+      if (keyName === 'b06' || keyName === 'b07' || keyName === 'rededge2' || keyName === 'rededge3') return asset;
+    }
   }
   throw new StacFetcherError('STAC_BAND_NOT_FOUND', `Required ${band} band was not found in scene ${scene.id}`);
 }

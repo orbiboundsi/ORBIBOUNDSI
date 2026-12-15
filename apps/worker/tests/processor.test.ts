@@ -40,7 +40,7 @@ test('keeps a fresh asset in warm-up and does not score it', async () => {
     { sceneId: 'h1', datetime: '2026-10-01T00:00:00Z', cloudCover: 1, meanReflectance: 1 },
     { sceneId: 'h2', datetime: '2026-10-02T00:00:00Z', cloudCover: 1, meanReflectance: 1 },
   ]));
-  assert.equal(result.status, 'ready');
+  assert.equal(result.status, 'warming_up');
   assert.equal(result.errorCode, 'BASELINE_WARMUP');
   assert.equal(result.result, undefined);
 });

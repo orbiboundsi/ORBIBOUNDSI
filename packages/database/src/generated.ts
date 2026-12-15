@@ -73,7 +73,10 @@ export type Database = {
           cloud_cover: number
           created_at: string
           id: string
+          is_usable: boolean
           mean_reflectance: number
+          ndre: number | null
+          ndvi: number | null
           observed_at: string
           scene_datetime: string
           scene_id: string
@@ -83,7 +86,10 @@ export type Database = {
           cloud_cover: number
           created_at?: string
           id?: string
+          is_usable?: boolean
           mean_reflectance: number
+          ndre?: number | null
+          ndvi?: number | null
           observed_at?: string
           scene_datetime: string
           scene_id: string
@@ -93,7 +99,10 @@ export type Database = {
           cloud_cover?: number
           created_at?: string
           id?: string
+          is_usable?: boolean
           mean_reflectance?: number
+          ndre?: number | null
+          ndvi?: number | null
           observed_at?: string
           scene_datetime?: string
           scene_id?: string

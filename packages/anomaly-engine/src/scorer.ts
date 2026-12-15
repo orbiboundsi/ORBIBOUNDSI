@@ -1,20 +1,88 @@
-import type { AnomalyResult, SceneData } from './types.js';
+import type { AgricultureSignalOptions, AnomalyResult, EvidencePayload, SceneData, VegetationObservation } from './types.js';
 
-function clamp(value: number, min: number, max: number): number { return Math.min(max, Math.max(min, value)); }
+export const MINIMUM_BASELINE_OBSERVATIONS = 3;
+export const DEFAULT_MAX_CLOUD_COVER = 20;
+export const DEFAULT_NDVI_MEANINGFUL_DECLINE_PERCENT = 10;
+export const DEFAULT_NDRE_SUPPORTING_DECLINE_PERCENT = 5;
+export const AGRICULTURE_MODEL_VERSION = 'agriculture-v1-ndvi-ndre-b05';
+
+function isFiniteNumber(value: number | null | undefined): value is number { return value !== null && value !== undefined && Number.isFinite(value); }
+function mean(values: number[]): number { return values.reduce((sum, value) => sum + value, 0) / values.length; }
+function clamp(value: number, min = 0, max = 100): number { return Math.min(max, Math.max(min, value)); }
 function round(value: number, places: number): number { const factor = 10 ** places; return Math.round(value * factor) / factor; }
+function percentChange(baseline: number, current: number): number { return baseline === 0 ? (current === 0 ? 0 : current > 0 ? 100 : -100) : ((current - baseline) / Math.abs(baseline)) * 100; }
+
+export function calculateNdvi(nir: number, red: number): number | null { const denominator = nir + red; return denominator === 0 ? null : (nir - red) / denominator; }
+export function calculateNdre(nir: number, redEdge: number): number | null { const denominator = nir + redEdge; return denominator === 0 ? null : (nir - redEdge) / denominator; }
+
+export function isUsableObservation(observation: Pick<VegetationObservation, 'ndvi' | 'ndre' | 'cloudCover' | 'isUsable'>, maxCloudCover = DEFAULT_MAX_CLOUD_COVER): boolean {
+  return observation.isUsable && isFiniteNumber(observation.ndvi) && isFiniteNumber(observation.ndre) && observation.cloudCover >= 0 && observation.cloudCover <= maxCloudCover;
+}
+
+export function buildAgricultureSignal(historicalObservations: VegetationObservation[], currentObservation: VegetationObservation, threshold: number, options: AgricultureSignalOptions = {}): EvidencePayload {
+  const minimum = options.minimumBaselineObservations ?? MINIMUM_BASELINE_OBSERVATIONS;
+  const maxCloudCover = options.maxCloudCover ?? DEFAULT_MAX_CLOUD_COVER;
+  const ndviGate = options.ndviMeaningfulDeclinePercent ?? DEFAULT_NDVI_MEANINGFUL_DECLINE_PERCENT;
+  const ndreGate = options.ndreSupportingDeclinePercent ?? DEFAULT_NDRE_SUPPORTING_DECLINE_PERCENT;
+  const validHistory = historicalObservations.filter((observation) => isUsableObservation(observation, maxCloudCover));
+  const currentUsable = isUsableObservation(currentObservation, maxCloudCover);
+  const baselineNdvi = validHistory.length > 0 ? mean(validHistory.map((observation) => observation.ndvi as number)) : null;
+  const baselineNdre = validHistory.length > 0 ? mean(validHistory.map((observation) => observation.ndre as number)) : null;
+  const currentNdvi = currentUsable ? currentObservation.ndvi : null;
+  const currentNdre = currentUsable ? currentObservation.ndre : null;
+  const ndviPercentChange = baselineNdvi !== null && currentNdvi !== null ? percentChange(baselineNdvi, currentNdvi) : null;
+  const ndrePercentChange = baselineNdre !== null && currentNdre !== null ? percentChange(baselineNdre, currentNdre) : null;
+  const enoughBaseline = validHistory.length >= minimum;
+  const qualityStatus = !enoughBaseline || !currentUsable ? 'insufficient_data' : currentObservation.cloudCover <= maxCloudCover ? 'pass' : 'fail';
+  const ndviDecline = ndviPercentChange !== null && ndviPercentChange <= -ndviGate;
+  const ndreDecline = ndrePercentChange !== null && ndrePercentChange <= -ndreGate;
+  const ndviRisk = ndviPercentChange === null ? 0 : clamp(-ndviPercentChange * 2.5);
+  const ndreRisk = ndrePercentChange === null ? 0 : clamp(-ndrePercentChange * 2.5);
+  const riskScore = enoughBaseline && currentUsable ? Math.round(ndviRisk * 0.65 + ndreRisk * 0.35) : 0;
+  const thresholdCrossed = enoughBaseline && currentUsable && riskScore >= threshold;
+  const alertConfirmed = thresholdCrossed && qualityStatus === 'pass' && ndviDecline && ndreDecline;
+  const status = enoughBaseline ? 'ready' : 'warming_up';
+  const explanation = alertConfirmed && ndviPercentChange !== null && ndrePercentChange !== null
+    ? `Significant decline in crop health detected in this area. NDVI decreased ${Math.abs(ndviPercentChange).toFixed(1)}% from the clean-image baseline, while NDRE decreased ${Math.abs(ndrePercentChange).toFixed(1)}%. Latest usable observation was captured on ${currentObservation.observedAt} with ${currentObservation.cloudCover.toFixed(1)}% cloud cover.`
+    : status === 'warming_up'
+      ? `Baseline is being built. A risk score will appear after enough valid observations are collected. ${validHistory.length} of ${minimum} valid observations are available.`
+      : !currentUsable ? 'No usable observation is available for scoring.' : 'No confirmed multi-index alert was generated for the latest usable observation.';
+  return {
+    riskScore,
+    explanation,
+    baselineValue: baselineNdvi ?? 0,
+    currentValue: currentNdvi ?? 0,
+    percentChange: ndviPercentChange ?? 0,
+    zScore: 0,
+    baselineNdvi: baselineNdvi === null ? null : round(baselineNdvi, 6),
+    currentNdvi: currentNdvi === null ? null : round(currentNdvi, 6),
+    ndviPercentChange: ndviPercentChange === null ? null : round(ndviPercentChange, 2),
+    baselineNdre: baselineNdre === null ? null : round(baselineNdre, 6),
+    currentNdre: currentNdre === null ? null : round(currentNdre, 6),
+    ndrePercentChange: ndrePercentChange === null ? null : round(ndrePercentChange, 2),
+    observationCount: validHistory.length,
+    qualityStatus,
+    thresholdCrossed,
+    alertConfirmed,
+    status,
+    modelVersion: AGRICULTURE_MODEL_VERSION,
+    sceneId: currentObservation.sceneId,
+    observedAt: currentObservation.observedAt,
+    cloudCover: currentObservation.cloudCover,
+    threshold,
+  };
+}
 
 export function computeRiskScore(historicalScenes: SceneData[], currentScene: SceneData): AnomalyResult {
   if (historicalScenes.length < 3) throw new Error('INSUFFICIENT_BASELINE');
-  if (!Number.isFinite(currentScene.meanReflectance)) throw new Error('INVALID_CURRENT_SCENE');
+  if (!isFiniteNumber(currentScene.meanReflectance)) throw new Error('INVALID_CURRENT_SCENE');
   const values = historicalScenes.map((scene) => scene.meanReflectance);
-  if (values.some((value) => !Number.isFinite(value))) throw new Error('INVALID_HISTORICAL_SCENE');
-  const baselineValue = values.reduce((sum, value) => sum + value, 0) / values.length;
-  const variance = values.reduce((sum, value) => sum + (value - baselineValue) ** 2, 0) / values.length;
+  if (values.some((value) => !isFiniteNumber(value))) throw new Error('INVALID_HISTORICAL_SCENE');
+  const baselineValue = mean(values as number[]);
+  const variance = (values as number[]).reduce((sum, value) => sum + (value - baselineValue) ** 2, 0) / values.length;
   const standardDeviation = Math.sqrt(variance);
-  const percentChange = baselineValue === 0 ? 0 : ((currentScene.meanReflectance - baselineValue) / Math.abs(baselineValue)) * 100;
+  const percent = percentChange(baselineValue, currentScene.meanReflectance);
   const zScore = standardDeviation === 0 ? (currentScene.meanReflectance === baselineValue ? 0 : currentScene.meanReflectance > baselineValue ? 3 : -3) : (currentScene.meanReflectance - baselineValue) / standardDeviation;
-  const riskScore = clamp(50 + zScore * 15, 0, 100);
-  const direction = percentChange >= 0 ? 'increased' : 'decreased';
-  const explanation = `Risk ${Math.round(riskScore)} because reflectance ${direction} by ${Math.abs(round(percentChange, 2))}% versus the ${values.length}-scene baseline.`;
-  return { riskScore: round(riskScore, 2), explanation, baselineValue: round(baselineValue, 6), currentValue: currentScene.meanReflectance, percentChange: round(percentChange, 2), zScore: round(zScore, 4) };
+  const riskScore = clamp(50 + zScore * 15);
+  return { riskScore: round(riskScore, 2), explanation: `Risk ${Math.round(riskScore)} because reflectance ${percent >= 0 ? 'increased' : 'decreased'} by ${Math.abs(round(percent, 2))}% versus the ${values.length}-scene baseline.`, baselineValue: round(baselineValue, 6), currentValue: currentScene.meanReflectance, percentChange: round(percent, 2), zScore: round(zScore, 4), baselineNdvi: null, currentNdvi: null, ndviPercentChange: null, baselineNdre: null, currentNdre: null, ndrePercentChange: null, observationCount: values.length, qualityStatus: 'pass', thresholdCrossed: false, alertConfirmed: false, status: 'ready', modelVersion: 'legacy-reflectance-v1' };
 }

@@ -5,7 +5,7 @@ import type { ClaimedAsset, ProcessingLogEntry, WorkerProcessingStatus } from '.
 
 type Client = SupabaseClient<Database>;
 interface RpcClient { rpc(name: string, args: Record<string, unknown>): Promise<{ data: unknown; error: { message: string } | null }> }
-interface ObservationRow { scene_id: string; scene_datetime: string; mean_reflectance: number; cloud_cover: number }
+interface ObservationRow { scene_id: string; scene_datetime: string; observed_at: string; mean_reflectance: number; ndvi: number | null; ndre: number | null; cloud_cover: number; is_usable: boolean }
 
 export function createWorkerClient(): Client {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -26,17 +26,21 @@ export async function recordObservation(client: Client, assetId: string, scene: 
     asset_id: assetId,
     scene_id: scene.sceneId,
     scene_datetime: scene.datetime,
-    mean_reflectance: scene.meanReflectance,
+    observed_at: scene.observedAt ?? scene.datetime,
+    mean_reflectance: scene.meanReflectance ?? 0,
+    ndvi: scene.ndvi ?? null,
+    ndre: scene.ndre ?? null,
     cloud_cover: scene.cloudCover,
+    is_usable: scene.isUsable === true && scene.ndvi !== null && scene.ndre !== null,
   }, { onConflict: 'asset_id,scene_id', ignoreDuplicates: true }).select('id').maybeSingle();
   if (error) throw error;
   return data !== null;
 }
 
 export async function loadObservations(client: Client, assetId: string): Promise<SceneData[]> {
-  const { data, error } = await client.from('asset_observations').select('scene_id,scene_datetime,mean_reflectance,cloud_cover').eq('asset_id', assetId).order('scene_datetime', { ascending: true }).limit(100);
+  const { data, error } = await client.from('asset_observations').select('scene_id,scene_datetime,observed_at,mean_reflectance,ndvi,ndre,cloud_cover,is_usable').eq('asset_id', assetId).eq('is_usable', true).order('scene_datetime', { ascending: true }).limit(100);
   if (error) throw error;
-  return (data as ObservationRow[]).map((row) => ({ sceneId: row.scene_id, datetime: row.scene_datetime, meanReflectance: row.mean_reflectance, cloudCover: row.cloud_cover }));
+  return (data as ObservationRow[]).map((row) => ({ sceneId: row.scene_id, datetime: row.scene_datetime, observedAt: row.observed_at, meanReflectance: row.mean_reflectance, ndvi: row.ndvi, ndre: row.ndre, cloudCover: row.cloud_cover, isUsable: row.is_usable }));
 }
 
 export async function updateAsset(client: Client, assetId: string, patch: { riskScore?: number; status: WorkerProcessingStatus; sceneId?: string; errorMessage?: string | null }): Promise<void> {

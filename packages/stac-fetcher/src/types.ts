@@ -4,5 +4,5 @@ export interface BandMetadata { name?: string; commonName?: string; centerWavele
 export interface SatelliteAsset { href: string; title?: string; roles?: string[]; bands?: BandMetadata[] }
 export interface SatelliteScene { id: string; datetime: string; cloudCover: number; assets: Record<string, SatelliteAsset> }
 export interface FetchResult { scenes: SatelliteScene[]; searchedAt: string }
-export type SpectralBand = 'red' | 'nir'
+export type SpectralBand = 'red' | 'nir' | 'redEdge'
 export interface StacFetcherConfig { apiUrl: string; collection?: string; timeoutMs?: number; maxRetries?: number; fetchImpl?: typeof fetch; sleep?: (ms: number) => Promise<void> }

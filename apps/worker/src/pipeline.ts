@@ -65,11 +65,11 @@ export function createDependencies(client: WorkerClient, apiUrl: string, collect
       const result = await fetchSatelliteMetadata({ bbox: bbox(asset.geo_boundary), daysBack: 30, maxCloudCover: 80, limit: 5 }, { apiUrl, collection });
       const scene = result?.scenes[0];
       if (scene === undefined) throw new Error('STAC_NO_SCENES');
-      return { sceneId: scene.id, datetime: scene.datetime, cloudCover: scene.cloudCover, redHref: findBandAsset(scene, 'red').href, nirHref: findBandAsset(scene, 'nir').href };
+      return { sceneId: scene.id, datetime: scene.datetime, cloudCover: scene.cloudCover, redHref: findBandAsset(scene, 'red').href, nirHref: findBandAsset(scene, 'nir').href, redEdgeHref: findBandAsset(scene, 'redEdge').href };
     },
     readCog: async (asset, scene) => {
-      const cog = await readCogWindow({ url: scene.redHref, polygon: polygon(asset.geo_boundary) }, { url: scene.nirHref, polygon: polygon(asset.geo_boundary) });
-      return { bytesRead: cog.bytesRead, scene: { sceneId: scene.sceneId, datetime: scene.datetime, cloudCover: scene.cloudCover, meanReflectance: cog.meanReflectance } };
+      const cog = await readCogWindow({ url: scene.redHref, polygon: polygon(asset.geo_boundary) }, { url: scene.nirHref, polygon: polygon(asset.geo_boundary) }, scene.redEdgeHref === undefined ? undefined : { url: scene.redEdgeHref, polygon: polygon(asset.geo_boundary) });
+      return { bytesRead: cog.bytesRead, scene: { sceneId: scene.sceneId, datetime: scene.datetime, observedAt: scene.datetime, cloudCover: scene.cloudCover, meanReflectance: cog.meanReflectance, ndvi: cog.ndvi, ndre: cog.ndre, isUsable: cog.ndvi !== null && cog.ndre !== null && scene.cloudCover <= 20 } };
     },
     loadHistory: (assetId: string) => loadObservations(client, assetId),
     recordObservation: (assetId, scene) => recordObservation(client, assetId, scene),

@@ -13,6 +13,7 @@ export interface SelectedScene {
   cloudCover: number;
   redHref: string;
   nirHref: string;
+  redEdgeHref?: string;
 }
 
 export interface WorkerDependencies {
