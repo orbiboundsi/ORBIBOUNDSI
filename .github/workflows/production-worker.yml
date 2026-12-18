@@ -36,7 +36,9 @@ jobs:
         run: pnpm install --frozen-lockfile=false
 
       - name: Run bounded production worker
-        run: pnpm --filter @orbibound-ai/worker start
+        run: |
+          CLEAN_SERVICE_ROLE_KEY="$(printf '%s' "$SUPABASE_SERVICE_ROLE_KEY" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          SUPABASE_SERVICE_ROLE_KEY="$CLEAN_SERVICE_ROLE_KEY" pnpm --filter @orbibound-ai/worker start
         env:
           NEXT_PUBLIC_SUPABASE_URL: https://thrgxznmblxtlzbicsrk.supabase.co
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
