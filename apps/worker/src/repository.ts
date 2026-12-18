@@ -6,6 +6,7 @@ import type { ClaimedAsset, ProcessingLogEntry, WorkerProcessingStatus } from '.
 type Client = SupabaseClient<Database>;
 interface RpcClient { rpc(name: string, args: Record<string, unknown>): Promise<{ data: unknown; error: { message: string } | null }> }
 interface ObservationRow { scene_id: string; scene_datetime: string; observed_at: string; mean_reflectance: number; ndvi: number | null; ndre: number | null; cloud_cover: number; is_usable: boolean }
+interface ClaimedAssetRow { asset_id: string; user_id: string; asset_name: string; geo_boundary: unknown; refresh_frequency_days: number; alert_threshold: number; locked_by: string }
 
 export function createWorkerClient(): Client {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -18,7 +19,10 @@ export async function claimDueAssets(client: Client, workerId: string, maxAssets
   const rpc = client as unknown as RpcClient;
   const { data, error } = await rpc.rpc('claim_due_asset_schedules', { p_worker_id: workerId, p_limit: maxAssets, p_stale_after: `${staleAfterMinutes} minutes` });
   if (error) throw new Error(`CLAIM_ERROR: ${error.message}`);
-  return Array.isArray(data) ? data.map((row: unknown) => row as ClaimedAsset) : [];
+  return Array.isArray(data) ? data.map((row: unknown) => {
+    const claimed = row as ClaimedAssetRow;
+    return { id: claimed.asset_id, user_id: claimed.user_id, asset_name: claimed.asset_name, geo_boundary: claimed.geo_boundary, refresh_frequency_days: claimed.refresh_frequency_days, alert_threshold: claimed.alert_threshold };
+  }) : [];
 }
 
 export async function recordObservation(client: Client, assetId: string, scene: SceneData): Promise<boolean> {
