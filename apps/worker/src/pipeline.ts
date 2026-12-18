@@ -63,7 +63,9 @@ export function createDependencies(client: WorkerClient, apiUrl: string, collect
     stacCollection: collection,
     fetchMetadata: async (asset: ClaimedAsset) => {
       const result = await fetchSatelliteMetadata({ bbox: bbox(asset.geo_boundary), daysBack: 30, maxCloudCover: 80, limit: 5 }, { apiUrl, collection });
-      const scene = result?.scenes[0];
+      const existingScenes = await loadObservations(client, asset.id);
+      const existingSceneIds = new Set(existingScenes.map((existing) => existing.sceneId));
+      const scene = result?.scenes.find((candidate) => !existingSceneIds.has(candidate.id));
       if (scene === undefined) throw new Error('STAC_NO_SCENES');
       return { sceneId: scene.id, datetime: scene.datetime, cloudCover: scene.cloudCover, redHref: findBandAsset(scene, 'red').href, nirHref: findBandAsset(scene, 'nir').href, redEdgeHref: findBandAsset(scene, 'redEdge').href };
     },
