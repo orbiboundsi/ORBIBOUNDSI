@@ -44,16 +44,24 @@ DO $provision$
 DECLARE
   existing_trigger record;
 BEGIN
-  IF current_user <> 'postgres' THEN
-    RAISE EXCEPTION 'Migration must run as postgres to preserve ensure_rls ownership';
-  END IF;
-
   SELECT evtowner, evtevent, evtenabled, evttags, evtfoid
   INTO existing_trigger
   FROM pg_event_trigger
   WHERE evtname = 'ensure_rls';
 
   IF NOT FOUND THEN
+    IF current_user <> 'postgres' THEN
+      RAISE EXCEPTION 'ensure_rls is absent; cannot create it as role % because the verified production owner is postgres', current_user;
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1
+      FROM pg_roles
+      WHERE rolname = current_user
+        AND rolsuper
+    ) THEN
+      RAISE EXCEPTION 'ensure_rls is absent; role % has no SUPERUSER privilege (pg_roles.rolsuper is false), and CREATE EVENT TRIGGER requires a superuser', current_user;
+    END IF;
+
     EXECUTE $ddl$
       CREATE EVENT TRIGGER ensure_rls
       ON ddl_command_end
