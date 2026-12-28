@@ -45,6 +45,7 @@ function polygonJson(points: Position[]): string {
 export function AoiMapEditor({ onPolygonChange }: AoiMapEditorProps): React.ReactElement {
   const container = useRef<HTMLDivElement>(null);
   const mapRef = useRef<Map | null>(null);
+  const initialStyleLoadedRef = useRef(false);
   const closedRef = useRef(false);
   const [points, setPoints] = useState<Position[]>([]);
   const [closed, setClosed] = useState(false);
@@ -96,8 +97,17 @@ export function AoiMapEditor({ onPolygonChange }: AoiMapEditorProps): React.Reac
             if (!disposed) setMapError(true);
           };
 
+          const handleStyleLoad = (): void => {
+            initialStyleLoadedRef.current = true;
+          };
+
           const handleMapError = (event: { error?: unknown }): void => {
-            if (!disposed && isFatalMapInitializationError(event, MAP_STYLE_URL)) setMapError(true);
+            if (
+              !disposed
+              && isFatalMapInitializationError(event, MAP_STYLE_URL, !initialStyleLoadedRef.current)
+            ) {
+              setMapError(true);
+            }
           };
 
           const handleClick = (event: MapMouseEvent): void => {
@@ -105,11 +115,13 @@ export function AoiMapEditor({ onPolygonChange }: AoiMapEditorProps): React.Reac
           };
 
           map.on('load', handleLoad);
+          map.on('style.load', handleStyleLoad);
           map.on('webglcontextlost', handleWebglContextLost);
           map.on('error', handleMapError);
           map.on('click', handleClick);
           cleanupMapListeners = () => {
             map.off('load', handleLoad);
+            map.off('style.load', handleStyleLoad);
             map.off('webglcontextlost', handleWebglContextLost);
             map.off('error', handleMapError);
             map.off('click', handleClick);

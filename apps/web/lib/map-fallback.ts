@@ -7,6 +7,9 @@ interface ErrorDetails {
   message?: unknown;
   name?: unknown;
   url?: unknown;
+  style?: unknown;
+  sourceId?: unknown;
+  tile?: unknown;
   error?: unknown;
   cause?: unknown;
 }
@@ -21,9 +24,16 @@ function isRecord(value: unknown): value is ErrorDetails {
  * style document to the GeoJSON fallback; constructor/load setup failures are
  * handled directly by the component.
  */
-export function isFatalMapInitializationError(value: unknown, styleUrl: string): boolean {
+export function isFatalMapInitializationError(
+  value: unknown,
+  styleUrl: string,
+  initialStyleLoading: boolean,
+): boolean {
   const pending: unknown[] = [value];
   const visited = new Set<unknown>();
+  let hasStyleOrigin = false;
+  let hasSourceOrTileContext = false;
+  let hasStyleLoadFailure = false;
 
   while (pending.length > 0) {
     const current = pending.pop();
@@ -42,22 +52,22 @@ export function isFatalMapInitializationError(value: unknown, styleUrl: string):
     const type = details && typeof details.type === 'string' ? details.type : '';
     const url = details && typeof details.url === 'string' ? details.url : '';
 
-    if (
-      type === 'webglcontextlost'
-      || WEBGL_FATAL_ERROR.test(`${name} ${message}`)
-      || STYLE_FATAL_ERROR.test(message)
-      || name === 'SyntaxError'
-      || STYLE_SCHEMA_ERROR.test(message)
-      || url === styleUrl
-      || message.includes(styleUrl)
-    ) {
+    if (type === 'webglcontextlost' || WEBGL_FATAL_ERROR.test(`${name} ${message}`)) {
       return true;
     }
 
     if (details) {
+      hasStyleOrigin ||= details.style !== undefined;
+      hasSourceOrTileContext ||= details.sourceId !== undefined || details.tile !== undefined;
       pending.push(details.error, details.cause);
     }
+
+    hasStyleLoadFailure ||= STYLE_FATAL_ERROR.test(message)
+      || name === 'SyntaxError'
+      || STYLE_SCHEMA_ERROR.test(message)
+      || url === styleUrl
+      || message.includes(styleUrl);
   }
 
-  return false;
+  return initialStyleLoading && hasStyleOrigin && !hasSourceOrTileContext && hasStyleLoadFailure;
 }
