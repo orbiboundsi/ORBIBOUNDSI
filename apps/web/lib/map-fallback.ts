@@ -1,5 +1,6 @@
 const WEBGL_FATAL_ERROR = /(?:webgl.*(?:context(?:\s+was)?\s+lost|not supported|unavailable|failed|unable|initiali[sz]|creation)|(?:context(?:\s+was)?\s+lost|not supported|failed to create|unable to initialize).*webgl)/i;
 const STYLE_FATAL_ERROR = /(?:style|stylesheet).*(?:invalid|failed|unable|could not|error)|(?:invalid|failed|unable|could not|error).*(?:style|stylesheet)/i;
+const STYLE_SCHEMA_ERROR = /^(?:root|style|version|name|metadata|center|zoom|bearing|pitch|light|terrain|projection|glyphs|sprite|sources|layers|transition|fog|sky)(?:\[[^\]]+\])?(?:\.|:)/i;
 
 interface ErrorDetails {
   type?: unknown;
@@ -45,6 +46,8 @@ export function isFatalMapInitializationError(value: unknown, styleUrl: string):
       type === 'webglcontextlost'
       || WEBGL_FATAL_ERROR.test(`${name} ${message}`)
       || STYLE_FATAL_ERROR.test(message)
+      || name === 'SyntaxError'
+      || STYLE_SCHEMA_ERROR.test(message)
       || url === styleUrl
       || message.includes(styleUrl)
     ) {
