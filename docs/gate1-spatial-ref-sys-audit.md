@@ -73,15 +73,16 @@ The trigger does not retroactively enable RLS on the existing extension-managed 
 
 ## 4. `rls_auto_enable()` function grants
 
-The function privilege check returned:
+The earlier privilege snapshot below predates the production revoke migration. A fresh read-only catalog check on 2026-12-28, after `20261216071549_revoke_public_execute_on_security_definer_functions`, returned:
 
 | Role | `EXECUTE` |
 |---|---|
-| `anon` | `true` |
-| `authenticated` | `true` |
+| `postgres` (owner) | `true` |
+| `anon` | `false` |
+| `authenticated` | `false` |
 | `service_role` | `true` |
 
-Although the event-trigger function is not an ordinary API operation, broad direct `EXECUTE` grants are unnecessary for the application roles and should be reviewed in the remediation design. The event trigger itself is owned by `postgres` and is the mechanism that invokes it for matching DDL events.
+The tracked replay bootstrap `20261216071548_provision_rls_auto_enable.sql` reproduces the production function definition and trigger metadata before the revoke migration. The production event trigger is owned by `postgres` and invokes the function for matching DDL events.
 
 ## 5. `SECURITY DEFINER` function findings
 
@@ -90,7 +91,7 @@ The public schema audit returned these `SECURITY DEFINER` functions:
 | Function | Owner | `search_path` | anon | authenticated | service_role |
 |---|---|---|---:|---:|---:|
 | `claim_due_asset_schedules(text, integer, interval)` | project-owned public function | `public` | false | false | true |
-| `rls_auto_enable()` | `postgres` | `pg_catalog` | true | true | true |
+| `rls_auto_enable()` | `postgres` | `pg_catalog` | false | false | true |
 | `st_estimatedextent(text, text)` | `supabase_admin` | unset (`NULL`) | true | true | true |
 | `st_estimatedextent(text, text, text)` | `supabase_admin` | unset (`NULL`) | true | true | true |
 | `st_estimatedextent(text, text, text, boolean)` | `supabase_admin` | unset (`NULL`) | true | true | true |
@@ -238,4 +239,4 @@ The production audit also found broad default privileges on public tables, funct
 
 ## Separate `rls_auto_enable()` review
 
-`public.rls_auto_enable()` remains an active event-trigger function with `search_path = pg_catalog`. Its direct `anon` and `authenticated` execute grants are unnecessary for normal application use, but no grant change is included in the candidate. The function's event-trigger ownership, behavior, and Supabase-managed compatibility must be tested separately before proposing a revoke.
+`public.rls_auto_enable()` remains an active event-trigger function with `search_path = pg_catalog`. The production catalog definition and `ensure_rls` event-trigger settings were retrieved read-only on 2026-12-28. The production revoke migration is applied: `anon` and `authenticated` now lack direct execute, while `postgres` and `service_role` retain it. PR #3 adds `20261216071548_provision_rls_auto_enable.sql` from that exact catalog source so a clean replay has the function before the following revoke migration. A fresh Supabase replay remains unverified because this environment has no Supabase CLI, Docker, or PostgreSQL client.
