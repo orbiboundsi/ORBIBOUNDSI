@@ -2,12 +2,15 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { Map, MapMouseEvent } from 'maplibre-gl';
+import { isFatalMapInitializationError } from '../lib/map-fallback';
 
 interface AoiMapEditorProps {
   onPolygonChange: (value: string) => void;
 }
 
 type Position = [number, number];
+
+const MAP_STYLE_URL = 'https://demotiles.maplibre.org/style.json';
 
 function featureData(points: Position[], closed: boolean): GeoJSON.FeatureCollection {
   const first = points[0];
@@ -50,7 +53,7 @@ export function AoiMapEditor({ onPolygonChange }: AoiMapEditorProps): React.Reac
 
   useEffect(() => {
     let disposed = false;
-    let cleanupClick: (() => void) | undefined;
+    let cleanupMapListeners: (() => void) | undefined;
 
     void import('maplibre-gl')
       .then(({ Map: MapLibreMap }) => {
@@ -59,41 +62,58 @@ export function AoiMapEditor({ onPolygonChange }: AoiMapEditorProps): React.Reac
         try {
           const map = new MapLibreMap({
             container: container.current,
-            style: 'https://demotiles.maplibre.org/style.json',
+            style: MAP_STYLE_URL,
             center: [67.03, 24.88],
             zoom: 10,
           });
           mapRef.current = map;
 
-          map.on('load', () => {
+          const handleLoad = (): void => {
             if (disposed) return;
-            map.addSource('aoi-editor', { type: 'geojson', data: featureData([], false) });
-            map.addLayer({
-              id: 'aoi-fill',
-              type: 'fill',
-              source: 'aoi-editor',
-              filter: ['==', '$type', 'Polygon'],
-              paint: { 'fill-color': '#43d9e6', 'fill-opacity': 0.18 },
-            });
-            map.addLayer({
-              id: 'aoi-line',
-              type: 'line',
-              source: 'aoi-editor',
-              paint: { 'line-color': '#43d9e6', 'line-width': 2 },
-            });
-            setMapError(false);
-            setReady(true);
-          });
+            try {
+              map.addSource('aoi-editor', { type: 'geojson', data: featureData([], false) });
+              map.addLayer({
+                id: 'aoi-fill',
+                type: 'fill',
+                source: 'aoi-editor',
+                filter: ['==', '$type', 'Polygon'],
+                paint: { 'fill-color': '#43d9e6', 'fill-opacity': 0.18 },
+              });
+              map.addLayer({
+                id: 'aoi-line',
+                type: 'line',
+                source: 'aoi-editor',
+                paint: { 'line-color': '#43d9e6', 'line-width': 2 },
+              });
+              setMapError(false);
+              setReady(true);
+            } catch {
+              setMapError(true);
+            }
+          };
 
-          map.on('error', () => {
-            if (!disposed && !map.isStyleLoaded()) setMapError(true);
-          });
+          const handleWebglContextLost = (): void => {
+            if (!disposed) setMapError(true);
+          };
+
+          const handleMapError = (event: { error?: unknown }): void => {
+            if (!disposed && isFatalMapInitializationError(event, MAP_STYLE_URL)) setMapError(true);
+          };
 
           const handleClick = (event: MapMouseEvent): void => {
             if (!closedRef.current) setPoints((current) => [...current, [event.lngLat.lng, event.lngLat.lat]]);
           };
+
+          map.on('load', handleLoad);
+          map.on('webglcontextlost', handleWebglContextLost);
+          map.on('error', handleMapError);
           map.on('click', handleClick);
-          cleanupClick = () => map.off('click', handleClick);
+          cleanupMapListeners = () => {
+            map.off('load', handleLoad);
+            map.off('webglcontextlost', handleWebglContextLost);
+            map.off('error', handleMapError);
+            map.off('click', handleClick);
+          };
         } catch {
           if (!disposed) setMapError(true);
         }
@@ -104,7 +124,7 @@ export function AoiMapEditor({ onPolygonChange }: AoiMapEditorProps): React.Reac
 
     return () => {
       disposed = true;
-      cleanupClick?.();
+      cleanupMapListeners?.();
       mapRef.current?.remove();
       mapRef.current = null;
     };
