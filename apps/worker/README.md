@@ -21,6 +21,12 @@ STAC_COLLECTION=sentinel-2-l2a
 WORKER_ID=worker-production-1
 WORKER_MAX_ASSETS=50
 WORKER_STALE_AFTER_MINUTES=30
+# Optional thresholds (approved initial defaults)
+MAX_OBSERVATION_AGE_HOURS=144
+BASELINE_WINDOW_DAYS=90
+SHORT_RETRY_DELAY_HOURS=24
+ALERT_EMAIL_RETRY_WINDOW_HOURS=48
+STAC_CANDIDATE_LIMIT=20
 ```
 
 The service-role key is server-side only and must never be committed or printed.
