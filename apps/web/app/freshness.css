@@ -1,0 +1,1 @@
+.freshness-current { color:var(--ob-green); border-color:#52d49a55; }.freshness-stale { color:var(--ob-amber); border-color:#f2b84b55; }.freshness-unavailable { color:var(--ob-muted); }
