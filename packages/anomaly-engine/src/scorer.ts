@@ -1,4 +1,5 @@
-import type { AgricultureSignalOptions, AnomalyResult, EvidencePayload, SceneData, VegetationObservation } from './types.js';
+import { DEFAULT_BASELINE_WINDOW_DAYS, DEFAULT_MAX_OBSERVATION_AGE_HOURS, classifyFreshness, observationAgeHours, observationDateUtc } from './freshness.js';
+import type { AgricultureSignalOptions, AnomalyResult, EvidencePayload, QualityStatus, SceneData, VegetationObservation } from './types.js';
 
 export const MINIMUM_BASELINE_OBSERVATIONS = 3;
 export const DEFAULT_MAX_CLOUD_COVER = 20;
@@ -24,8 +25,33 @@ export function buildAgricultureSignal(historicalObservations: VegetationObserva
   const maxCloudCover = options.maxCloudCover ?? DEFAULT_MAX_CLOUD_COVER;
   const ndviGate = options.ndviMeaningfulDeclinePercent ?? DEFAULT_NDVI_MEANINGFUL_DECLINE_PERCENT;
   const ndreGate = options.ndreSupportingDeclinePercent ?? DEFAULT_NDRE_SUPPORTING_DECLINE_PERCENT;
-  const validHistory = historicalObservations.filter((observation) => isUsableObservation(observation, maxCloudCover));
+  const now = options.now ?? new Date();
+  const maxObservationAgeHours = options.maxObservationAgeHours ?? DEFAULT_MAX_OBSERVATION_AGE_HOURS;
+  const baselineWindowDays = options.baselineWindowDays ?? DEFAULT_BASELINE_WINDOW_DAYS;
+
   const currentUsable = isUsableObservation(currentObservation, maxCloudCover);
+  const ageHours = observationAgeHours(currentObservation.observedAt, now);
+  const freshness = classifyFreshness(ageHours, currentUsable, maxObservationAgeHours);
+  const observationDate = observationDateUtc(currentObservation.observedAt);
+
+  // Baseline window is measured back from the current capture timestamp. One observation per UTC
+  // capture date is kept. Tie-break for the same timestamp: lower scene ID wins.
+  const currentObservedMs = new Date(currentObservation.observedAt).getTime();
+  const referenceMs = Number.isNaN(currentObservedMs) ? now.getTime() : currentObservedMs;
+  const windowStartMs = referenceMs - baselineWindowDays * 86_400_000;
+  const usableHistory = historicalObservations.filter((observation) => observation.sceneId !== currentObservation.sceneId && isUsableObservation(observation, maxCloudCover));
+  const byDate = new Map<string, VegetationObservation>();
+  for (const observation of usableHistory) {
+    const observedMs = new Date(observation.observedAt).getTime();
+    if (Number.isNaN(observedMs) || observedMs < windowStartMs || observedMs > referenceMs) continue;
+    const date = observationDateUtc(observation.observedAt);
+    const existing = byDate.get(date);
+    if (existing === undefined) { byDate.set(date, observation); continue; }
+    const existingMs = new Date(existing.observedAt).getTime();
+    if (observedMs > existingMs || (observedMs === existingMs && observation.sceneId < existing.sceneId)) byDate.set(date, observation);
+  }
+  const validHistory = [...byDate.values()];
+
   const baselineNdvi = validHistory.length > 0 ? mean(validHistory.map((observation) => observation.ndvi as number)) : null;
   const baselineNdre = validHistory.length > 0 ? mean(validHistory.map((observation) => observation.ndre as number)) : null;
   const currentNdvi = currentUsable ? currentObservation.ndvi : null;
@@ -33,20 +59,27 @@ export function buildAgricultureSignal(historicalObservations: VegetationObserva
   const ndviPercentChange = baselineNdvi !== null && currentNdvi !== null ? percentChange(baselineNdvi, currentNdvi) : null;
   const ndrePercentChange = baselineNdre !== null && currentNdre !== null ? percentChange(baselineNdre, currentNdre) : null;
   const enoughBaseline = validHistory.length >= minimum;
-  const qualityStatus = !enoughBaseline || !currentUsable ? 'insufficient_data' : currentObservation.cloudCover <= maxCloudCover ? 'pass' : 'fail';
+  const qualityStatus: QualityStatus = !enoughBaseline || !currentUsable || freshness === 'unavailable'
+    ? 'insufficient_data'
+    : freshness === 'stale'
+      ? 'stale'
+      : 'pass';
   const ndviDecline = ndviPercentChange !== null && ndviPercentChange <= -ndviGate;
   const ndreDecline = ndrePercentChange !== null && ndrePercentChange <= -ndreGate;
   const ndviRisk = ndviPercentChange === null ? 0 : clamp(-ndviPercentChange * 2.5);
   const ndreRisk = ndrePercentChange === null ? 0 : clamp(-ndrePercentChange * 2.5);
   const riskScore = enoughBaseline && currentUsable ? Math.round(ndviRisk * 0.65 + ndreRisk * 0.35) : 0;
-  const thresholdCrossed = enoughBaseline && currentUsable && riskScore >= threshold;
+  const thresholdCrossed = enoughBaseline && currentUsable && freshness === 'current' && riskScore >= threshold;
   const alertConfirmed = thresholdCrossed && qualityStatus === 'pass' && ndviDecline && ndreDecline;
   const status = enoughBaseline ? 'ready' : 'warming_up';
-  const explanation = alertConfirmed && ndviPercentChange !== null && ndrePercentChange !== null
-    ? `Significant decline in crop health detected in this area. NDVI decreased ${Math.abs(ndviPercentChange).toFixed(1)}% from the clean-image baseline, while NDRE decreased ${Math.abs(ndrePercentChange).toFixed(1)}%. Latest usable observation was captured on ${currentObservation.observedAt} with ${currentObservation.cloudCover.toFixed(1)}% cloud cover.`
-    : status === 'warming_up'
-      ? `Baseline is being built. A risk score will appear after enough valid observations are collected. ${validHistory.length} of ${minimum} valid observations are available.`
-      : !currentUsable ? 'No usable observation is available for scoring.' : 'No confirmed multi-index alert was generated for the latest usable observation.';
+  const ageLabel = ageHours === null ? 'an unknown number of hours' : `${ageHours.toFixed(1)} hours`;
+  const explanation = freshness === 'stale'
+    ? `The latest usable observation was captured on ${observationDate} and is ${ageLabel} old at evaluation time. This is older than the ${maxObservationAgeHours}-hour maximum observation age, so stale data cannot confirm a new alert.`
+    : alertConfirmed && ndviPercentChange !== null && ndrePercentChange !== null
+      ? `Significant decline in crop health detected in this area. NDVI decreased ${Math.abs(ndviPercentChange).toFixed(1)}% from the clean-image baseline, while NDRE decreased ${Math.abs(ndrePercentChange).toFixed(1)}%. Latest usable observation was captured on ${observationDate} (${ageLabel} old at evaluation time) with ${currentObservation.cloudCover.toFixed(1)}% cloud cover.`
+      : status === 'warming_up'
+        ? `Baseline is being built. A risk score will appear after enough valid observations are collected. ${validHistory.length} of ${minimum} valid observations are available.`
+        : !currentUsable ? 'No usable observation is available for scoring.' : 'No confirmed multi-index alert was generated for the latest usable observation.';
   return {
     riskScore,
     explanation,
@@ -70,6 +103,9 @@ export function buildAgricultureSignal(historicalObservations: VegetationObserva
     observedAt: currentObservation.observedAt,
     cloudCover: currentObservation.cloudCover,
     threshold,
+    dataFreshness: freshness,
+    observationAgeHours: ageHours === null ? null : round(ageHours, 2),
+    observationDate,
   };
 }
 

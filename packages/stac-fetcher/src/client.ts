@@ -42,11 +42,16 @@ export async function fetchSatelliteMetadata(options: FetchOptions, config: Stac
   const now = options.now ?? new Date();
   const daysBack = options.daysBack ?? 30;
   if (!Number.isInteger(daysBack) || daysBack < 1 || daysBack > 365) throw new StacFetcherError('STAC_INVALID_RESPONSE', 'daysBack must be between 1 and 365');
+  if (options.maxAgeHours !== undefined && (!Number.isFinite(options.maxAgeHours) || options.maxAgeHours <= 0 || options.maxAgeHours > 8760)) throw new StacFetcherError('STAC_INVALID_RESPONSE', 'maxAgeHours must be between 0 and 8760');
   const maxCloudCover = options.maxCloudCover ?? 100;
   const limit = options.limit ?? DEFAULT_LIMIT;
-  const start = new Date(now.getTime() - daysBack * 86_400_000).toISOString();
+  // A maxAgeHours value overrides daysBack so the search window equals the freshness window.
+  const windowMs = options.maxAgeHours !== undefined ? options.maxAgeHours * 3_600_000 : daysBack * 86_400_000;
+  const startMs = now.getTime() - windowMs;
+  const start = new Date(startMs).toISOString();
   const end = now.toISOString();
-  const body = { collections: [config.collection ?? 'sentinel-2-l2a'], bbox: [options.bbox.minLng, options.bbox.minLat, options.bbox.maxLng, options.bbox.maxLat], datetime: `${start}/${end}`, limit, query: { 'eo:cloud_cover': { lte: maxCloudCover } } };
+  const sortOrder = options.sortOrder ?? 'newest';
+  const body = { collections: [config.collection ?? 'sentinel-2-l2a'], bbox: [options.bbox.minLng, options.bbox.minLat, options.bbox.maxLng, options.bbox.maxLat], datetime: `${start}/${end}`, limit, sortby: sortOrder === 'oldest' ? '+properties.datetime' : '-properties.datetime', query: { 'eo:cloud_cover': { lte: maxCloudCover } } };
   const fetchImpl = config.fetchImpl ?? fetch;
   const retries = config.maxRetries ?? DEFAULT_RETRIES;
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -59,8 +64,12 @@ export async function fetchSatelliteMetadata(options: FetchOptions, config: Stac
       if (response.status === 429) throw new StacFetcherError('STAC_RATE_LIMITED', 'STAC API rate limit exceeded', response.status);
       if (response.status >= 500) throw new StacFetcherError('STAC_API_ERROR', 'STAC API server error', response.status);
       if (!response.ok) throw new StacFetcherError('STAC_API_ERROR', 'STAC API request failed', response.status);
-      const scenes = parseScenes(await response.json());
-      scenes.sort((a, b) => a.cloudCover - b.cloudCover);
+      // Keep the server order. The client does not reorder candidates by cloud cover.
+      // Scenes older than the freshness window are dropped even if the server returns them.
+      const scenes = parseScenes(await response.json()).filter((scene) => {
+        const capturedAt = new Date(scene.datetime).getTime();
+        return !Number.isNaN(capturedAt) && capturedAt >= startMs && capturedAt <= now.getTime();
+      });
       return { scenes: scenes.slice(0, limit), searchedAt: now.toISOString() };
     } catch (error: unknown) {
       if (error instanceof StacFetcherError) lastError = error;
