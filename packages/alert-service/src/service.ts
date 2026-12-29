@@ -1,4 +1,200 @@
+import { observationAgeHours, observationDateUtc } from '@orbibound-ai/anomaly-engine';
 import type { AnomalyResult } from '@orbibound-ai/anomaly-engine';
-import type { AlertAsset, AlertConfig, AlertDeliveryResult, AlertEvent, AlertSender } from './types.js';
-export interface AlertHistoryRepository { exists(dedupeKey: string): Promise<boolean>; insert(entry: { assetId: string; sceneId: string; riskScore: number; threshold: number; explanation: string; dedupeKey: string; webhookDelivered: boolean; emailSent: boolean; webhookError: string | null; emailError: string | null }): Promise<void> }
-export async function sendAlert(asset: AlertAsset, result: AnomalyResult, sceneId: string, config: AlertConfig, sender: AlertSender, history: AlertHistoryRepository, now = new Date()): Promise<AlertDeliveryResult> { if (result.riskScore < asset.threshold) return { duplicate: false, webhookDelivered: false, emailSent: false, webhookError: null, emailError: null, dedupeKey: `${asset.id}:${sceneId}:${asset.threshold}` }; const dedupeKey = `${asset.id}:${sceneId}:${asset.threshold}`; if (await history.exists(dedupeKey)) return { duplicate: true, webhookDelivered: false, emailSent: false, webhookError: null, emailError: null, dedupeKey }; const event: AlertEvent = { asset, result, sceneId, triggeredAt: now.toISOString() }; const delivery = await sender.send(event, config); await history.insert({ assetId: asset.id, sceneId, riskScore: result.riskScore, threshold: asset.threshold, explanation: result.explanation, dedupeKey, ...delivery }); return { duplicate: false, dedupeKey, ...delivery }; }
+import type { AlertAsset, AlertConfig, AlertDeliveryResult, AlertEvent, AlertSender, EmailDeliveryStatus } from './types.js';
+
+/** Proposed default email retry window. Configurable through ALERT_EMAIL_RETRY_WINDOW_HOURS. */
+export const DEFAULT_ALERT_EMAIL_RETRY_WINDOW_HOURS = 48;
+/** Delivery lease: a claimed email attempt is not picked up by another worker for this long. */
+export const DEFAULT_EMAIL_RETRY_LEASE_MINUTES = 5;
+
+/** Detection record written once per field and UTC observation date. Delivery state is stored on the same row. */
+export interface AlertDetectionInput {
+  assetId: string;
+  sceneId: string;
+  observationDate: string;
+  observedAt: string | null;
+  riskScore: number;
+  threshold: number;
+  explanation: string;
+  dedupeKey: string;
+  triggeredAt: string;
+}
+
+export interface AlertHistoryRow {
+  id: string;
+  assetId: string;
+  sceneId: string;
+  observationDate: string | null;
+  observedAt: string | null;
+  riskScore: number;
+  threshold: number;
+  explanation: string;
+  dedupeKey: string;
+  triggeredAt: string;
+  webhookDelivered: boolean;
+  webhookError: string | null;
+  emailSent: boolean;
+  emailError: string | null;
+  emailStatus: EmailDeliveryStatus;
+  emailAttempts: number;
+  lastEmailAttemptAt: string | null;
+  emailSentAt: string | null;
+  emailMessageId: string | null;
+}
+
+export interface AlertDeliveryUpdate {
+  webhookDelivered?: boolean;
+  webhookError?: string | null;
+  emailSent: boolean;
+  emailError: string | null;
+  emailMessageId: string | null;
+  emailStatus: EmailDeliveryStatus;
+  attemptedAt: string;
+  emailSentAt: string | null;
+}
+
+export interface AlertHistoryRepository {
+  /** Atomically insert a pending detection row. Returns null when the field/observation-date pair is already claimed. */
+  createPending(entry: AlertDetectionInput): Promise<AlertHistoryRow | null>;
+  findByDate(assetId: string, observationDate: string): Promise<AlertHistoryRow | null>;
+  /** Atomically lease one email delivery attempt. Returns null when another worker holds the lease or delivery is final. */
+  claimEmailAttempt(id: string, leaseMinutes: number): Promise<AlertHistoryRow | null>;
+  updateDelivery(id: string, update: AlertDeliveryUpdate): Promise<void>;
+  /** Rows whose email delivery is still pending or failed and was first detected at or after `since`. */
+  listPendingEmail(assetId: string, since: Date): Promise<AlertHistoryRow[]>;
+}
+
+export interface SendAlertOptions {
+  observationDate?: string;
+  observedAt?: string;
+  observationAgeHours?: number | null;
+  leaseMinutes?: number;
+}
+
+export interface RetryPendingAlertsOptions {
+  now?: Date;
+  emailRetryWindowHours?: number;
+  leaseMinutes?: number;
+}
+
+export interface RetryPendingAlertsResult {
+  attempted: number;
+  delivered: number;
+  failed: number;
+}
+
+function failedResult(dedupeKey: string, existing: AlertHistoryRow | null): AlertDeliveryResult {
+  return {
+    duplicate: true,
+    webhookDelivered: existing?.webhookDelivered ?? false,
+    emailSent: existing?.emailSent ?? false,
+    webhookError: existing?.webhookError ?? null,
+    emailError: existing?.emailError ?? null,
+    emailMessageId: existing?.emailMessageId ?? null,
+    emailStatus: existing?.emailStatus ?? null,
+    dedupeKey,
+    alertId: existing?.id ?? null,
+  };
+}
+
+/**
+ * Detect and deliver one alert. A unique (asset_id, observation_date) claim decides which caller
+ * creates the alert row. Only that caller sends the first delivery attempt. Duplicate detections for
+ * the same field and UTC observation date (for example a second tile on the same day, or a changed
+ * threshold) return `duplicate: true` and send nothing.
+ */
+export async function sendAlert(asset: AlertAsset, result: AnomalyResult, sceneId: string, config: AlertConfig, sender: AlertSender, history: AlertHistoryRepository, now = new Date(), options: SendAlertOptions = {}): Promise<AlertDeliveryResult> {
+  const observationDate = options.observationDate ?? result.observationDate ?? observationDateUtc(now);
+  const dedupeKey = `${asset.id}:${observationDate}`;
+  if (result.riskScore < asset.threshold) return { duplicate: false, webhookDelivered: false, emailSent: false, webhookError: null, emailError: null, emailMessageId: null, emailStatus: null, dedupeKey, alertId: null };
+
+  const observedAt = options.observedAt ?? null;
+  const created = await history.createPending({ assetId: asset.id, sceneId, observationDate, observedAt, riskScore: result.riskScore, threshold: asset.threshold, explanation: result.explanation, dedupeKey, triggeredAt: now.toISOString() });
+  if (created === null) return failedResult(dedupeKey, await history.findByDate(asset.id, observationDate));
+
+  const claimed = await history.claimEmailAttempt(created.id, options.leaseMinutes ?? DEFAULT_EMAIL_RETRY_LEASE_MINUTES);
+  if (claimed === null) return failedResult(dedupeKey, created);
+
+  const ageHours = options.observationAgeHours !== undefined ? options.observationAgeHours : observedAt === null ? null : observationAgeHours(observedAt, now);
+  const event: AlertEvent = {
+    asset,
+    result: { riskScore: result.riskScore, explanation: result.explanation },
+    sceneId,
+    observationDate,
+    observationAgeHours: ageHours,
+    triggeredAt: now.toISOString(),
+  };
+  const delivery = await sender.send(event, config);
+  const emailStatus: EmailDeliveryStatus = delivery.emailSent ? 'sent' : config.emailEnabled ? 'failed' : 'skipped';
+  await history.updateDelivery(created.id, {
+    webhookDelivered: delivery.webhookDelivered,
+    webhookError: delivery.webhookError,
+    emailSent: delivery.emailSent,
+    emailError: delivery.emailError,
+    emailMessageId: delivery.emailMessageId,
+    emailStatus,
+    attemptedAt: now.toISOString(),
+    emailSentAt: delivery.emailSent ? now.toISOString() : null,
+  });
+  return {
+    duplicate: false,
+    webhookDelivered: delivery.webhookDelivered,
+    emailSent: delivery.emailSent,
+    webhookError: delivery.webhookError,
+    emailError: delivery.emailError,
+    emailMessageId: delivery.emailMessageId,
+    emailStatus,
+    dedupeKey,
+    alertId: created.id,
+  };
+}
+
+async function sendEmailOnly(sender: AlertSender, event: AlertEvent, config: AlertConfig): Promise<{ emailSent: boolean; emailError: string | null; emailMessageId: string | null }> {
+  if (sender.sendEmail !== undefined) return sender.sendEmail(event, config);
+  const result = await sender.send(event, config);
+  return { emailSent: result.emailSent, emailError: result.emailError, emailMessageId: result.emailMessageId };
+}
+
+/**
+ * Retry email delivery for alerts of one field whose email is still pending or failed and whose
+ * first detection is inside the retry window. Each attempt is leased atomically, so concurrent
+ * workers do not send the same retry at the same time. This does not repeat a delivered webhook.
+ */
+export async function retryPendingAlerts(asset: AlertAsset, config: AlertConfig, sender: AlertSender, history: AlertHistoryRepository, options: RetryPendingAlertsOptions = {}): Promise<RetryPendingAlertsResult> {
+  const now = options.now ?? new Date();
+  const windowHours = options.emailRetryWindowHours ?? DEFAULT_ALERT_EMAIL_RETRY_WINDOW_HOURS;
+  const leaseMinutes = options.leaseMinutes ?? DEFAULT_EMAIL_RETRY_LEASE_MINUTES;
+  const since = new Date(now.getTime() - windowHours * 3_600_000);
+  const pending = await history.listPendingEmail(asset.id, since);
+  let attempted = 0;
+  let delivered = 0;
+  let failed = 0;
+  for (const row of pending) {
+    if (row.emailSent || row.emailStatus === 'sent' || row.emailStatus === 'skipped') continue;
+    if (row.observationDate === null) continue;
+    const claimed = await history.claimEmailAttempt(row.id, leaseMinutes);
+    if (claimed === null) continue;
+    attempted += 1;
+    const observedAt = row.observedAt ?? `${row.observationDate}T00:00:00Z`;
+    const event: AlertEvent = {
+      asset,
+      result: { riskScore: row.riskScore, explanation: row.explanation },
+      sceneId: row.sceneId,
+      observationDate: row.observationDate,
+      observationAgeHours: observationAgeHours(observedAt, now),
+      triggeredAt: row.triggeredAt,
+    };
+    const outcome = await sendEmailOnly(sender, event, config);
+    const emailStatus: EmailDeliveryStatus = outcome.emailSent ? 'sent' : config.emailEnabled ? 'failed' : 'skipped';
+    await history.updateDelivery(row.id, {
+      emailSent: outcome.emailSent,
+      emailError: outcome.emailError,
+      emailMessageId: outcome.emailMessageId,
+      emailStatus,
+      attemptedAt: now.toISOString(),
+      emailSentAt: outcome.emailSent ? now.toISOString() : null,
+    });
+    if (outcome.emailSent) delivered += 1; else failed += 1;
+  }
+  return { attempted, delivered, failed };
+}
