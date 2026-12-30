@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildAgricultureSignal, calculateNdre, calculateNdvi, DEFAULT_MAX_OBSERVATION_AGE_HOURS } from '../src/index.js';
+import { buildAgricultureSignal, calculateNdre, calculateNdvi, DEFAULT_MAX_OBSERVATION_AGE_HOURS, FUTURE_OBSERVATION_TOLERANCE_MINUTES, observationAgeHours, observationDateUtc } from '../src/index.js';
 import type { AgricultureSignalOptions, VegetationObservation } from '../src/index.js';
 
 // Fixture clock: one hour after the fixture "current" capture on 2026-12-04.
@@ -135,6 +135,32 @@ test('case 5b: same-day baseline duplicate uses a deterministic tie-breaker', ()
   // The later capture (tile-b, observedAt 12:00) wins the day.
   assert.equal(first.observationCount, 3);
   assert.ok(Math.abs((first.baselineNdvi ?? 0) - (0.6 + 0.7 + 0.7) / 3) < 1e-6);
+});
+
+test('F-01: a future capture timestamp is unavailable and cannot confirm an alert', () => {
+  const futureNow = new Date('2026-12-04T00:00:00Z');
+  // Ten minutes ahead of the evaluation clock: beyond the five-minute clock-skew tolerance.
+  const future = current({ observedAt: '2026-12-04T00:10:00Z' });
+  assert.equal(observationAgeHours(future.observedAt, futureNow), null);
+  const result = buildAgricultureSignal(history(), future, 50, { now: futureNow });
+  assert.equal(result.dataFreshness, 'unavailable');
+  assert.equal(result.qualityStatus, 'insufficient_data');
+  assert.equal(result.thresholdCrossed, false);
+  assert.equal(result.alertConfirmed, false);
+  assert.equal(result.observationAgeHours, null);
+
+  // Four minutes ahead is inside the clock-skew tolerance and stays current.
+  const skewed = current({ observedAt: '2026-12-04T00:04:00Z' });
+  const skewedAge = observationAgeHours(skewed.observedAt, futureNow);
+  assert.ok(skewedAge !== null && skewedAge >= 0 && skewedAge <= FUTURE_OBSERVATION_TOLERANCE_MINUTES / 60);
+  const skewedResult = buildAgricultureSignal(history(), skewed, 50, { now: futureNow });
+  assert.equal(skewedResult.dataFreshness, 'current');
+  assert.equal(skewedResult.alertConfirmed, true);
+});
+
+test('F-10 helper: an invalid timestamp has no observation date', () => {
+  assert.equal(observationDateUtc('not-a-date'), null);
+  assert.equal(observationDateUtc('2026-12-04T23:30:00Z'), '2026-12-04');
 });
 
 test('case 6: cloud cover at 20% is usable and 20.01% is not', () => {

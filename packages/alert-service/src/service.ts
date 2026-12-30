@@ -1,5 +1,6 @@
 import { observationAgeHours, observationDateUtc } from '@orbibound-ai/anomaly-engine';
 import type { AnomalyResult } from '@orbibound-ai/anomaly-engine';
+import { AlertError } from './types.js';
 import type { AlertAsset, AlertConfig, AlertDeliveryResult, AlertEvent, AlertSender, EmailDeliveryStatus } from './types.js';
 
 /** Proposed default email retry window. Configurable through ALERT_EMAIL_RETRY_WINDOW_HOURS. */
@@ -51,6 +52,14 @@ export interface AlertDeliveryUpdate {
   emailStatus: EmailDeliveryStatus;
   attemptedAt: string;
   emailSentAt: string | null;
+  /** Attempt number returned by claimEmailAttempt. The update is applied only if the row still holds this attempt. */
+  expectedAttempts: number;
+}
+
+/** A pending alert email joined with the asset needed to render the retry message. */
+export interface PendingAlertEmail {
+  asset: AlertAsset;
+  row: AlertHistoryRow;
 }
 
 export interface AlertHistoryRepository {
@@ -62,6 +71,8 @@ export interface AlertHistoryRepository {
   updateDelivery(id: string, update: AlertDeliveryUpdate): Promise<void>;
   /** Rows whose email delivery is still pending or failed and was first detected at or after `since`. */
   listPendingEmail(assetId: string, since: Date): Promise<AlertHistoryRow[]>;
+  /** Pending or failed email rows across all assets, first detected at or after `since`. */
+  listPendingEmailAll(since: Date): Promise<PendingAlertEmail[]>;
 }
 
 export interface SendAlertOptions {
@@ -75,6 +86,8 @@ export interface RetryPendingAlertsOptions {
   now?: Date;
   emailRetryWindowHours?: number;
   leaseMinutes?: number;
+  /** Called for each row that fails during a cross-asset sweep. Errors are not rethrown by the sweep. */
+  onError?: (error: unknown, pending: PendingAlertEmail) => void;
 }
 
 export interface RetryPendingAlertsResult {
@@ -103,8 +116,15 @@ function failedResult(dedupeKey: string, existing: AlertHistoryRow | null): Aler
  * the same field and UTC observation date (for example a second tile on the same day, or a changed
  * threshold) return `duplicate: true` and send nothing.
  */
+function isValidObservationDate(value: string | null | undefined): value is string {
+  if (value === null || value === undefined || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
 export async function sendAlert(asset: AlertAsset, result: AnomalyResult, sceneId: string, config: AlertConfig, sender: AlertSender, history: AlertHistoryRepository, now = new Date(), options: SendAlertOptions = {}): Promise<AlertDeliveryResult> {
   const observationDate = options.observationDate ?? result.observationDate ?? observationDateUtc(now);
+  if (!isValidObservationDate(observationDate)) throw new AlertError('ALERT_INVALID_OBSERVATION_DATE', 'Observation date must be a valid UTC date (YYYY-MM-DD)');
   const dedupeKey = `${asset.id}:${observationDate}`;
   if (result.riskScore < asset.threshold) return { duplicate: false, webhookDelivered: false, emailSent: false, webhookError: null, emailError: null, emailMessageId: null, emailStatus: null, dedupeKey, alertId: null };
 
@@ -135,6 +155,7 @@ export async function sendAlert(asset: AlertAsset, result: AnomalyResult, sceneI
     emailStatus,
     attemptedAt: now.toISOString(),
     emailSentAt: delivery.emailSent ? now.toISOString() : null,
+    expectedAttempts: claimed.emailAttempts,
   });
   return {
     duplicate: false,
@@ -155,6 +176,46 @@ async function sendEmailOnly(sender: AlertSender, event: AlertEvent, config: Ale
   return { emailSent: result.emailSent, emailError: result.emailError, emailMessageId: result.emailMessageId };
 }
 
+type RetryOutcome = 'skipped' | 'delivered' | 'failed';
+interface RetryRowResult {
+  outcome: RetryOutcome;
+  error?: unknown;
+}
+
+async function retryPendingRow(pending: PendingAlertEmail, config: AlertConfig, sender: AlertSender, history: AlertHistoryRepository, now: Date, leaseMinutes: number): Promise<RetryRowResult> {
+  const { asset, row } = pending;
+  if (row.emailSent || row.emailStatus === 'sent' || row.emailStatus === 'skipped') return { outcome: 'skipped' };
+  if (row.observationDate === null || !isValidObservationDate(row.observationDate)) return { outcome: 'skipped' };
+  const claimed = await history.claimEmailAttempt(row.id, leaseMinutes);
+  if (claimed === null) return { outcome: 'skipped' };
+  const observedAt = row.observedAt ?? `${row.observationDate}T00:00:00Z`;
+  const event: AlertEvent = {
+    asset,
+    result: { riskScore: row.riskScore, explanation: row.explanation },
+    sceneId: row.sceneId,
+    observationDate: row.observationDate,
+    observationAgeHours: observationAgeHours(observedAt, now),
+    triggeredAt: row.triggeredAt,
+  };
+  try {
+    const outcome = await sendEmailOnly(sender, event, config);
+    const emailStatus: EmailDeliveryStatus = outcome.emailSent ? 'sent' : config.emailEnabled ? 'failed' : 'skipped';
+    const sentAt = outcome.emailSent ? now.toISOString() : null;
+    await history.updateDelivery(row.id, {
+      emailSent: outcome.emailSent,
+      emailError: outcome.emailError,
+      emailMessageId: outcome.emailMessageId,
+      emailStatus,
+      attemptedAt: now.toISOString(),
+      emailSentAt: sentAt,
+      expectedAttempts: claimed.emailAttempts,
+    });
+    return { outcome: outcome.emailSent ? 'delivered' : 'failed' };
+  } catch (error: unknown) {
+    return { outcome: 'failed', error };
+  }
+}
+
 /**
  * Retry email delivery for alerts of one field whose email is still pending or failed and whose
  * first detection is inside the retry window. Each attempt is leased atomically, so concurrent
@@ -165,36 +226,51 @@ export async function retryPendingAlerts(asset: AlertAsset, config: AlertConfig,
   const windowHours = options.emailRetryWindowHours ?? DEFAULT_ALERT_EMAIL_RETRY_WINDOW_HOURS;
   const leaseMinutes = options.leaseMinutes ?? DEFAULT_EMAIL_RETRY_LEASE_MINUTES;
   const since = new Date(now.getTime() - windowHours * 3_600_000);
-  const pending = await history.listPendingEmail(asset.id, since);
+  const rows = await history.listPendingEmail(asset.id, since);
   let attempted = 0;
   let delivered = 0;
   let failed = 0;
-  for (const row of pending) {
-    if (row.emailSent || row.emailStatus === 'sent' || row.emailStatus === 'skipped') continue;
-    if (row.observationDate === null) continue;
-    const claimed = await history.claimEmailAttempt(row.id, leaseMinutes);
-    if (claimed === null) continue;
+  for (const row of rows) {
+    const result = await retryPendingRow({ asset, row }, config, sender, history, now, leaseMinutes);
+    if (result.error !== undefined) options.onError?.(result.error, { asset, row });
+    if (result.outcome === 'skipped') continue;
     attempted += 1;
-    const observedAt = row.observedAt ?? `${row.observationDate}T00:00:00Z`;
-    const event: AlertEvent = {
-      asset,
-      result: { riskScore: row.riskScore, explanation: row.explanation },
-      sceneId: row.sceneId,
-      observationDate: row.observationDate,
-      observationAgeHours: observationAgeHours(observedAt, now),
-      triggeredAt: row.triggeredAt,
-    };
-    const outcome = await sendEmailOnly(sender, event, config);
-    const emailStatus: EmailDeliveryStatus = outcome.emailSent ? 'sent' : config.emailEnabled ? 'failed' : 'skipped';
-    await history.updateDelivery(row.id, {
-      emailSent: outcome.emailSent,
-      emailError: outcome.emailError,
-      emailMessageId: outcome.emailMessageId,
-      emailStatus,
-      attemptedAt: now.toISOString(),
-      emailSentAt: outcome.emailSent ? now.toISOString() : null,
-    });
-    if (outcome.emailSent) delivered += 1; else failed += 1;
+    if (result.outcome === 'delivered') delivered += 1; else failed += 1;
+  }
+  return { attempted, delivered, failed };
+}
+
+/**
+ * Cross-asset sweep of pending or failed alert emails still inside the retry window. This is
+ * independent of each asset's refresh schedule and also recovers rows left leased by a crashed
+ * worker once the lease expires. Each row is fenced by its claim attempt number. A row error is
+ * reported through onError and does not stop the rest of the sweep.
+ */
+export async function retryPendingAlertEmails(config: AlertConfig, sender: AlertSender, history: AlertHistoryRepository, options: RetryPendingAlertsOptions = {}): Promise<RetryPendingAlertsResult> {
+  const now = options.now ?? new Date();
+  const windowHours = options.emailRetryWindowHours ?? DEFAULT_ALERT_EMAIL_RETRY_WINDOW_HOURS;
+  const leaseMinutes = options.leaseMinutes ?? DEFAULT_EMAIL_RETRY_LEASE_MINUTES;
+  const since = new Date(now.getTime() - windowHours * 3_600_000);
+  const rows = await history.listPendingEmailAll(since);
+  let attempted = 0;
+  let delivered = 0;
+  let failed = 0;
+  for (const pending of rows) {
+    try {
+      const result = await retryPendingRow(pending, config, sender, history, now, leaseMinutes);
+      if (result.error !== undefined) {
+        failed += 1;
+        attempted += 1;
+        options.onError?.(result.error, pending);
+        continue;
+      }
+      if (result.outcome === 'skipped') continue;
+      attempted += 1;
+      if (result.outcome === 'delivered') delivered += 1; else failed += 1;
+    } catch (error: unknown) {
+      failed += 1;
+      options.onError?.(error, pending);
+    }
   }
   return { attempted, delivered, failed };
 }

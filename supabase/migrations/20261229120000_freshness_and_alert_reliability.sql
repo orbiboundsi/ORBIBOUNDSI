@@ -3,6 +3,34 @@
 -- The migration is additive. It never deletes alert history rows. It is safe to re-run:
 -- column additions, constraints, indexes and functions are idempotent, and the one-time
 -- backfills only run when the new columns do not exist yet.
+--
+-- Maintenance notes:
+--   * Run during a low-traffic window. Adding columns is fast, but the backfill UPDATE takes row
+--     locks and the unique index build takes a SHARE lock that blocks writes until it finishes.
+--   * The DROP CONSTRAINT / ADD CONSTRAINT blocks outside the DO block revalidate the full table
+--     under an ACCESS EXCLUSIVE lock on every re-run. On large tables, schedule a maintenance
+--     window for the first apply or the re-run.
+--   * Re-run checks both new columns in each sentinel. A partial manual add of only one column is
+--     detected and the missing sibling columns are added.
+--
+-- Rollback notes (manual, by an operator):
+--   * There is no automatic down migration. Before rolling back code, stop the worker so no new
+--     writes use the new columns or RPC.
+--   * Legacy alert_history duplicate rows that were assigned observation_date = NULL to satisfy the
+--     unique index CANNOT be restored from this migration; their original UTC date mapping is lost
+--     unless it is re-derived from public.asset_observations by (asset_id, scene_id).
+--   * To remove the schema objects, run in this order: DROP FUNCTION IF EXISTS
+--     public.claim_alert_email_attempt(uuid, interval); DROP INDEX IF EXISTS
+--     public.alert_history_pending_email_idx; DROP INDEX IF EXISTS
+--     public.alert_history_asset_observation_date_uidx; ALTER TABLE public.alert_history DROP
+--     CONSTRAINT IF EXISTS alert_history_email_attempts_non_negative, DROP CONSTRAINT IF EXISTS
+--     alert_history_email_status_allowed, DROP COLUMN IF EXISTS email_message_id, DROP COLUMN IF
+--     EXISTS email_sent_at, DROP COLUMN IF EXISTS last_email_attempt_at, DROP COLUMN IF EXISTS
+--     email_attempts, DROP COLUMN IF EXISTS email_status, DROP COLUMN IF EXISTS observed_at, DROP
+--     COLUMN IF EXISTS observation_date; ALTER TABLE public.monitored_assets DROP CONSTRAINT IF
+--     EXISTS monitored_assets_data_freshness_allowed, DROP COLUMN IF EXISTS data_freshness, DROP
+--     COLUMN IF EXISTS last_usable_observed_at. Review alert_history_dedupe_key_uidx and the old
+--     worker code before deploying a rollback. Keep a backup before dropping columns.
 
 -- ---------------------------------------------------------------------------
 -- 1. Column additions and one-time backfills.
@@ -13,9 +41,13 @@ DECLARE
   had_alert_delivery boolean;
 BEGIN
   -- 1a. Asset freshness state derived from the newest usable observation.
+  -- Check both new columns so a partial manual add still completes the missing sibling.
   SELECT EXISTS (
     SELECT 1 FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = 'monitored_assets' AND column_name = 'data_freshness'
+  ) AND EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'monitored_assets' AND column_name = 'last_usable_observed_at'
   ) INTO had_asset_freshness;
 
   IF NOT had_asset_freshness THEN
@@ -28,7 +60,7 @@ BEGIN
     UPDATE public.monitored_assets a
     SET last_usable_observed_at = latest.observed_at,
         data_freshness = CASE
-          WHEN latest.observed_at >= timezone('utc', now()) - interval '144 hours' THEN 'current'
+          WHEN latest.observed_at >= now() - interval '144 hours' THEN 'current'
           ELSE 'stale'
         END
     FROM (
@@ -41,9 +73,13 @@ BEGIN
   END IF;
 
   -- 1b. Alert history: separate detection state from email delivery state.
+  -- Check both the date column and the delivery status column so partial state is repaired.
   SELECT EXISTS (
     SELECT 1 FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = 'alert_history' AND column_name = 'observation_date'
+  ) AND EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'alert_history' AND column_name = 'email_status'
   ) INTO had_alert_delivery;
 
   IF NOT had_alert_delivery THEN
@@ -155,14 +191,17 @@ LANGUAGE sql
 SECURITY DEFINER
 SET search_path = public
 AS $$
+  -- last_email_attempt_at is timestamptz. Compare and write it with database time (now()) so lease
+  -- expiry does not depend on the worker clock or the session time zone. The incremented
+  -- email_attempts value is the fence token for updateDelivery.
   UPDATE public.alert_history
   SET email_status = 'pending',
       email_attempts = email_attempts + 1,
-      last_email_attempt_at = timezone('utc', now())
+      last_email_attempt_at = now()
   WHERE id = p_alert_id
     AND email_sent = false
     AND email_status IN ('pending', 'failed')
-    AND (last_email_attempt_at IS NULL OR last_email_attempt_at < timezone('utc', now()) - p_lease)
+    AND (last_email_attempt_at IS NULL OR last_email_attempt_at < now() - p_lease)
   RETURNING *;
 $$;
 

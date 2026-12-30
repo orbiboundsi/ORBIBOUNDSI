@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { claimDueAssets, loadRecordedSceneIds, nextRunAt } from '../src/repository.js';
+import { claimDueAssets, createAlertHistoryRepository, loadObservations, loadRecordedSceneIds, nextRunAt } from '../src/repository.js';
 
 test('passes configured stale-lock duration to the claim RPC', async () => {
   let received: Record<string, unknown> | undefined;
@@ -32,6 +32,57 @@ test('loads every processed scene ID, usable or unusable, with no is_usable filt
   assert.equal(selectedColumns, 'scene_id');
   assert.equal(filterColumn, 'asset_id');
   assert.deepEqual([...ids].sort(), ['cloudy-scene', 'usable-scene']);
+});
+
+test('F-03: loadObservations loads the newest 100 usable rows and returns them oldest-first', async () => {
+  const rows = Array.from({ length: 120 }, (_, index) => ({
+    scene_id: `scene-${index}`,
+    scene_datetime: new Date(Date.UTC(2026, 0, 1) + index * 3_600_000).toISOString(),
+    observed_at: new Date(Date.UTC(2026, 0, 1) + index * 3_600_000).toISOString(),
+    mean_reflectance: 1,
+    ndvi: 0.5,
+    ndre: 0.3,
+    cloud_cover: 1,
+    is_usable: true,
+  }));
+  let order: { column: string; options: unknown } | undefined;
+  let limit: number | undefined;
+  const query = {
+    select: () => query,
+    eq: () => query,
+    order: (column: string, options: unknown) => { order = { column, options }; return query; },
+    limit: async (value: number) => {
+      limit = value;
+      const newest = [...rows].sort((a, b) => b.scene_datetime.localeCompare(a.scene_datetime)).slice(0, value);
+      return { data: newest, error: null };
+    },
+  };
+  const client = { from: (table: string) => { assert.equal(table, 'asset_observations'); return query; } } as unknown as Parameters<typeof loadObservations>[0];
+  const result = await loadObservations(client, 'asset-1');
+  assert.deepEqual(order, { column: 'scene_datetime', options: { ascending: false } });
+  assert.equal(limit, 100);
+  assert.equal(result.length, 100);
+  assert.equal(result[0]?.sceneId, 'scene-20', 'oldest of the newest 100 comes first');
+  assert.equal(result.at(-1)?.sceneId, 'scene-119', 'newest row is included');
+  assert.equal(result.some((scene) => scene.sceneId === 'scene-0'), false, 'oldest rows are not loaded');
+});
+
+test('F-06: updateDelivery is fenced on the claim attempt number and does not overwrite lease time', async () => {
+  let values: Record<string, unknown> | undefined;
+  const filters: Array<{ column: string; value: unknown }> = [];
+  const query = {
+    update: (input: Record<string, unknown>) => { values = input; return query; },
+    eq: (column: string, value: unknown) => { filters.push({ column, value }); return query; },
+    select: async () => ({ data: [], error: null }),
+  };
+  const client = { from: (table: string) => { assert.equal(table, 'alert_history'); return query; } } as unknown as Parameters<typeof createAlertHistoryRepository>[0];
+  const repository = createAlertHistoryRepository(client);
+  await assert.rejects(
+    () => repository.updateDelivery('alert-1', { emailSent: true, emailError: null, emailMessageId: '<msg@example.test>', emailStatus: 'sent', attemptedAt: '2026-12-04T00:00:00Z', emailSentAt: '2026-12-04T00:00:00Z', expectedAttempts: 2 }),
+    { code: 'ALERT_DELIVERY_FENCED' },
+  );
+  assert.deepEqual(filters, [{ column: 'id', value: 'alert-1' }, { column: 'email_attempts', value: 2 }]);
+  assert.equal(values !== undefined && 'last_email_attempt_at' in values, false, 'database claim time is not overwritten by the worker clock');
 });
 
 test('next run time uses the short retry delay when given and the full refresh interval otherwise', () => {

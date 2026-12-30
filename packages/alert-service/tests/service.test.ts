@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { retryPendingAlerts, sendAlert } from '../src/index.js';
-import type { AlertDetectionInput, AlertDeliveryUpdate, AlertHistoryRepository, AlertHistoryRow, AlertSender } from '../src/index.js';
+import { AlertError, retryPendingAlerts, retryPendingAlertEmails, sendAlert } from '../src/index.js';
+import type { AlertDetectionInput, AlertDeliveryUpdate, AlertHistoryRepository, AlertHistoryRow, AlertSender, PendingAlertEmail } from '../src/index.js';
 import type { AnomalyResult } from '@orbibound-ai/anomaly-engine';
 
 const OBSERVATION_DATE = '2026-12-04';
@@ -49,20 +49,30 @@ class MemoryAlertHistory implements AlertHistoryRepository {
     row.lastEmailAttemptAt = this.currentTime.toISOString();
     return { ...row };
   }
+  public assets: Record<string, { id: string; assetName: string; threshold: number; refresh_frequency_days?: number }> = {
+    a1: asset,
+    a2: { id: 'a2', assetName: 'South field (5-day refresh)', threshold: 75, refresh_frequency_days: 5 },
+  };
   public async updateDelivery(id: string, update: AlertDeliveryUpdate): Promise<void> {
     const row = this.rows.find((item) => item.id === id);
     if (row === undefined) throw new Error('ALERT_ROW_MISSING');
+    if (row.emailAttempts !== update.expectedAttempts) throw Object.assign(new Error('ALERT_DELIVERY_FENCED'), { code: 'ALERT_DELIVERY_FENCED' });
     if (update.webhookDelivered !== undefined) row.webhookDelivered = update.webhookDelivered;
     if (update.webhookError !== undefined) row.webhookError = update.webhookError;
     row.emailSent = update.emailSent;
     row.emailError = update.emailError;
     row.emailMessageId = update.emailMessageId;
     row.emailStatus = update.emailStatus;
-    row.lastEmailAttemptAt = update.attemptedAt;
     row.emailSentAt = update.emailSentAt;
   }
   public async listPendingEmail(assetId: string, since: Date): Promise<AlertHistoryRow[]> {
     return this.rows.filter((row) => row.assetId === assetId && !row.emailSent && (row.emailStatus === 'pending' || row.emailStatus === 'failed') && new Date(row.triggeredAt).getTime() >= since.getTime()).map((row) => ({ ...row }));
+  }
+  public async listPendingEmailAll(since: Date): Promise<PendingAlertEmail[]> {
+    return this.rows.filter((row) => !row.emailSent && (row.emailStatus === 'pending' || row.emailStatus === 'failed') && new Date(row.triggeredAt).getTime() >= since.getTime()).map((row) => ({
+      asset: this.assets[row.assetId] ?? { id: row.assetId, assetName: row.assetId, threshold: row.threshold },
+      row: { ...row },
+    }));
   }
 }
 
@@ -215,6 +225,88 @@ test('regression: a leased pending attempt blocks a concurrent retry worker', as
   history.currentTime = soon;
   const blocked = await retryPendingAlerts(asset, emailConfig, recordingSender({ email: 'ok' }).sender, history, { now: soon, emailRetryWindowHours: 48, leaseMinutes: 5 });
   assert.deepEqual(blocked, { attempted: 0, delivered: 0, failed: 0 });
+});
+
+test('F-02: cross-asset sweep retries a failed email for a 5-day refresh asset inside the 48-hour window', async () => {
+  const history = new MemoryAlertHistory();
+  const fiveDayAsset = { id: 'a2', assetName: 'South field (5-day refresh)', threshold: 75 };
+  const first = await sendAlert(fiveDayAsset, result, 'scene-a2', emailConfig, recordingSender({ email: 'fail' }).sender, history, TRIGGERED_AT, options());
+  assert.equal(first.emailStatus, 'failed');
+
+  // One day later: the asset itself is not processed (5-day refresh). The run-start sweep retries it.
+  const dayLater = new Date(TRIGGERED_AT.getTime() + 24 * 3_600_000);
+  history.currentTime = dayLater;
+  const working = recordingSender({ email: 'ok', messageId: '<sweep@example.test>' });
+  const retry = await retryPendingAlertEmails(emailConfig, working.sender, history, { now: dayLater, emailRetryWindowHours: 48, leaseMinutes: 5 });
+  assert.deepEqual(retry, { attempted: 1, delivered: 1, failed: 0 });
+  assert.equal(history.rows[0]?.emailStatus, 'sent');
+  assert.equal(history.rows[0]?.emailMessageId, '<sweep@example.test>');
+  assert.equal(working.calls.sendEmail, 1);
+
+  // After the 48-hour window the sweep stops retrying.
+  const history2 = new MemoryAlertHistory();
+  await sendAlert(fiveDayAsset, result, 'scene-a2', emailConfig, recordingSender({ email: 'fail' }).sender, history2, TRIGGERED_AT, options());
+  const tooLate = new Date(TRIGGERED_AT.getTime() + 49 * 3_600_000);
+  history2.currentTime = tooLate;
+  const stopped = await retryPendingAlertEmails(emailConfig, recordingSender({ email: 'ok' }).sender, history2, { now: tooLate, emailRetryWindowHours: 48, leaseMinutes: 5 });
+  assert.deepEqual(stopped, { attempted: 0, delivered: 0, failed: 0 });
+});
+
+test('F-02: sweep recovers a row left leased by a crashed worker after the lease expires', async () => {
+  const history = new MemoryAlertHistory();
+  await sendAlert(asset, result, 'scene-1', emailConfig, recordingSender({ email: 'fail' }).sender, history, TRIGGERED_AT, options());
+  // Mirror a worker that crashed after claiming the attempt and before saving the result.
+  const row = history.rows[0];
+  assert.ok(row !== undefined);
+  row.emailStatus = 'pending';
+  row.emailSent = false;
+  row.lastEmailAttemptAt = TRIGGERED_AT.toISOString();
+
+  const leased = new Date(TRIGGERED_AT.getTime() + 4 * 60_000);
+  history.currentTime = leased;
+  const blocked = await retryPendingAlertEmails(emailConfig, recordingSender({ email: 'ok' }).sender, history, { now: leased, emailRetryWindowHours: 48, leaseMinutes: 5 });
+  assert.deepEqual(blocked, { attempted: 0, delivered: 0, failed: 0 });
+
+  const expired = new Date(TRIGGERED_AT.getTime() + 6 * 60_000);
+  history.currentTime = expired;
+  const recovered = await retryPendingAlertEmails(emailConfig, recordingSender({ email: 'ok', messageId: '<recovered@example.test>' }).sender, history, { now: expired, emailRetryWindowHours: 48, leaseMinutes: 5 });
+  assert.deepEqual(recovered, { attempted: 1, delivered: 1, failed: 0 });
+  assert.equal(history.rows[0]?.emailSent, true);
+  assert.equal(history.rows[0]?.emailAttempts, 2);
+});
+
+test('F-06: a stale attempt cannot overwrite a newer delivery result', async () => {
+  const history = new MemoryAlertHistory();
+  await sendAlert(asset, result, 'scene-1', emailConfig, recordingSender({ email: 'fail' }).sender, history, TRIGGERED_AT, options());
+  const row = history.rows[0];
+  assert.ok(row !== undefined);
+  const later = new Date(TRIGGERED_AT.getTime() + 6 * 60_000);
+  history.currentTime = later;
+  const claimedByNewWorker = await history.claimEmailAttempt(row.id, 5);
+  assert.equal(claimedByNewWorker?.emailAttempts, 2);
+  const staleUpdate: AlertDeliveryUpdate = { emailSent: false, emailError: 'late failure', emailMessageId: null, emailStatus: 'failed', attemptedAt: later.toISOString(), emailSentAt: null, expectedAttempts: 1 };
+  await assert.rejects(() => history.updateDelivery(row.id, staleUpdate), { code: 'ALERT_DELIVERY_FENCED' });
+  assert.equal(history.rows[0]?.emailAttempts, 2, 'the newer claim is not overwritten');
+});
+
+test('F-07: a sender configuration error propagates and leaves the row pending', async () => {
+  const history = new MemoryAlertHistory();
+  const misconfigured: AlertSender = { send: async () => { throw new AlertError('ALERT_CONFIG_INVALID', 'Email alerts are enabled but SMTP is not configured'); } };
+  await assert.rejects(() => sendAlert(asset, result, 'scene-1', emailConfig, misconfigured, history, TRIGGERED_AT, options()), (error: unknown) => error instanceof AlertError && error.code === 'ALERT_CONFIG_INVALID');
+  assert.equal(history.rows.length, 1);
+  assert.equal(history.rows[0]?.emailSent, false);
+  assert.equal(history.rows[0]?.emailStatus, 'pending');
+});
+
+test('F-10: an invalid observation date is rejected before an alert row is created', async () => {
+  const history = new MemoryAlertHistory();
+  const { sender, calls } = recordingSender({ email: 'ok' });
+  await assert.rejects(
+    () => sendAlert(asset, { ...result, observationDate: 'not-a-date' }, 'scene-1', emailConfig, sender, history, TRIGGERED_AT, { observationDate: '2026-13-99', observedAt: OBSERVED_AT }),
+    (error: unknown) => error instanceof AlertError && error.code === 'ALERT_INVALID_OBSERVATION_DATE',
+  );
+  assert.equal(history.rows.length, 0);
+  assert.equal(calls.send, 0);
 });
 
 test('regression: email disabled records a skipped email and no retry is attempted', async () => {

@@ -1,6 +1,6 @@
 export { AlertError } from './types.js';
 export { buildAlertEmail, formatObservationAge, SmtpSender, validateWebhookUrl, WebhookSender } from './senders.js';
-export { DEFAULT_ALERT_EMAIL_RETRY_WINDOW_HOURS, DEFAULT_EMAIL_RETRY_LEASE_MINUTES, retryPendingAlerts, sendAlert } from './service.js';
+export { DEFAULT_ALERT_EMAIL_RETRY_WINDOW_HOURS, DEFAULT_EMAIL_RETRY_LEASE_MINUTES, retryPendingAlerts, retryPendingAlertEmails, sendAlert } from './service.js';
 export type {
   AlertAsset,
   AlertConfig,
@@ -16,6 +16,7 @@ export type {
   AlertSenderResult,
   EmailDeliveryOutcome,
   EmailDeliveryStatus,
+  PendingAlertEmail,
   RetryPendingAlertsOptions,
   RetryPendingAlertsResult,
   SendAlertOptions,

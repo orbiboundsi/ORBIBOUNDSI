@@ -1,7 +1,7 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { Database, MonitoredAsset } from '@orbibound-ai/database';
 import type { SceneData } from '@orbibound-ai/anomaly-engine';
-import type { AlertDeliveryUpdate, AlertDetectionInput, AlertHistoryRepository, AlertHistoryRow, EmailDeliveryStatus } from '@orbibound-ai/alert-service';
+import type { AlertAsset, AlertDeliveryUpdate, AlertDetectionInput, AlertHistoryRepository, AlertHistoryRow, EmailDeliveryStatus, PendingAlertEmail } from '@orbibound-ai/alert-service';
 import type { AssetUpdatePatch, ClaimedAsset, ProcessingLogEntry } from './types.js';
 
 type Client = SupabaseClient<Database>;
@@ -52,11 +52,14 @@ export async function recordObservation(client: Client, assetId: string, scene: 
   return data !== null;
 }
 
-/** Usable observations only. These feed the baseline and the stored last-usable observation. */
+/**
+ * Usable observations only. These feed the baseline and the stored last-usable observation.
+ * Load the newest 100 rows, then return them oldest-first so callers keep a stable order.
+ */
 export async function loadObservations(client: Client, assetId: string): Promise<SceneData[]> {
-  const { data, error } = await client.from('asset_observations').select('scene_id,scene_datetime,observed_at,mean_reflectance,ndvi,ndre,cloud_cover,is_usable').eq('asset_id', assetId).eq('is_usable', true).order('scene_datetime', { ascending: true }).limit(100);
+  const { data, error } = await client.from('asset_observations').select('scene_id,scene_datetime,observed_at,mean_reflectance,ndvi,ndre,cloud_cover,is_usable').eq('asset_id', assetId).eq('is_usable', true).order('scene_datetime', { ascending: false }).limit(100);
   if (error) throw error;
-  return (data as ObservationRow[]).map((row) => ({ sceneId: row.scene_id, datetime: row.scene_datetime, observedAt: row.observed_at, meanReflectance: row.mean_reflectance, ndvi: row.ndvi, ndre: row.ndre, cloudCover: row.cloud_cover, isUsable: row.is_usable }));
+  return (data as ObservationRow[]).map((row) => ({ sceneId: row.scene_id, datetime: row.scene_datetime, observedAt: row.observed_at, meanReflectance: row.mean_reflectance, ndvi: row.ndvi, ndre: row.ndre, cloudCover: row.cloud_cover, isUsable: row.is_usable })).reverse();
 }
 
 /** Every processed scene ID for the asset, usable or unusable, so recorded cloudy scenes are not selected again. */
@@ -180,23 +183,40 @@ export function createAlertHistoryRepository(client: Client): AlertHistoryReposi
       return rows.length === 0 ? null : mapAlertRow(rows[0] as AlertHistoryDbRow);
     },
     updateDelivery: async (id: string, update: AlertDeliveryUpdate): Promise<void> => {
+      // last_email_attempt_at is written by claim_alert_email_attempt with database time. This update
+      // is fenced on the attempt number returned by that claim, so a worker whose lease expired
+      // cannot overwrite a newer delivery result.
       const values: Record<string, unknown> = {
         email_sent: update.emailSent,
         email_error: update.emailError,
         email_message_id: update.emailMessageId,
         email_status: update.emailStatus,
-        last_email_attempt_at: update.attemptedAt,
         email_sent_at: update.emailSentAt,
       };
       if (update.webhookDelivered !== undefined) values.webhook_delivered = update.webhookDelivered;
       if (update.webhookError !== undefined) values.webhook_error = update.webhookError;
-      const { error } = await alerts.from('alert_history').update(values).eq('id', id);
+      const { data, error } = await alerts.from('alert_history').update(values).eq('id', id).eq('email_attempts', update.expectedAttempts).select('id');
       if (error) throw error;
+      if (!Array.isArray(data) || data.length === 0) throw Object.assign(new Error('ALERT_DELIVERY_FENCED: the email attempt lease was lost before the result was saved'), { code: 'ALERT_DELIVERY_FENCED' });
     },
     listPendingEmail: async (assetId: string, since: Date): Promise<AlertHistoryRow[]> => {
       const { data, error } = await alerts.from('alert_history').select('*').eq('asset_id', assetId).eq('email_sent', false).in('email_status', ['pending', 'failed']).gte('triggered_at', since.toISOString()).order('triggered_at', { ascending: true });
       if (error) throw error;
       return (data as AlertHistoryDbRow[]).map(mapAlertRow);
+    },
+    listPendingEmailAll: async (since: Date): Promise<PendingAlertEmail[]> => {
+      const { data, error } = await alerts.from('alert_history').select('*').eq('email_sent', false).in('email_status', ['pending', 'failed']).gte('triggered_at', since.toISOString()).order('triggered_at', { ascending: true });
+      if (error) throw error;
+      const rows = (data as AlertHistoryDbRow[]).map(mapAlertRow);
+      if (rows.length === 0) return [];
+      const assetIds = [...new Set(rows.map((row) => row.assetId))];
+      const { data: assetData, error: assetError } = await client.from('monitored_assets').select('id,asset_name,alert_threshold').in('id', assetIds);
+      if (assetError) throw assetError;
+      const assets = new Map<string, AlertAsset>((assetData as Array<{ id: string; asset_name: string; alert_threshold: number }>).map((asset) => [asset.id, { id: asset.id, assetName: asset.asset_name, threshold: Number(asset.alert_threshold) }]));
+      return rows.flatMap((row) => {
+        const asset = assets.get(row.assetId);
+        return asset === undefined ? [] : [{ asset, row }];
+      });
     },
   };
 }

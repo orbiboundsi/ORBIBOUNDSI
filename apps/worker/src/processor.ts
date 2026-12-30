@@ -12,6 +12,16 @@ function latestUsableObservedAt(observations: SceneData[]): string | null {
   return latest;
 }
 
+function stableErrorCode(error: unknown, fallback: string): string {
+  if (error instanceof Error && 'code' in error && typeof error.code === 'string') return error.code;
+  return error instanceof Error && error.name.length > 0 ? error.name : fallback;
+}
+
+function stableErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return typeof error === 'string' ? error : 'Unknown error';
+}
+
 export function assetFreshness(lastUsableObservedAt: string | null, now: Date, maxObservationAgeHours: number): DataFreshness {
   if (lastUsableObservedAt === null) return 'unavailable';
   const age = observationAgeHours(lastUsableObservedAt, now);
@@ -38,13 +48,24 @@ export async function processAsset(asset: ClaimedAsset, dependencies: WorkerDepe
   const started = now().getTime();
   await dependencies.writeLog({ assetId: asset.id, status: 'started' });
 
+  const logDeliveryError = async (event: string, fallbackCode: string, error: unknown, logEntry: { status: 'failed' | 'skipped'; sceneId?: string; bytesRead?: number }): Promise<void> => {
+    const code = stableErrorCode(error, fallbackCode);
+    const message = stableErrorMessage(error);
+    console.error(JSON.stringify({ event, assetId: asset.id, ...(logEntry.sceneId === undefined ? {} : { sceneId: logEntry.sceneId }), code, error: message }));
+    try {
+      await dependencies.writeLog({ assetId: asset.id, status: logEntry.status, ...(logEntry.sceneId === undefined ? {} : { sceneId: logEntry.sceneId }), ...(logEntry.bytesRead === undefined ? {} : { bytesRead: logEntry.bytesRead }), processingTimeMs: now().getTime() - started, errorCode: code, errorMessage: message });
+    } catch (logError: unknown) {
+      console.error(JSON.stringify({ event: 'processing_log_write_failed', assetId: asset.id, code: stableErrorCode(logError, 'PROCESSING_LOG_FAILED'), error: stableErrorMessage(logError) }));
+    }
+  };
   const pendingRetries = async (): Promise<boolean> => {
     if (dependencies.retryPendingAlerts === undefined) return false;
     try {
       const retry = await dependencies.retryPendingAlerts(asset);
       return retry.failed > 0;
-    } catch {
+    } catch (error: unknown) {
       // Alert delivery isolation: a retry error must not fail satellite processing, but ask for a short retry.
+      await logDeliveryError('alert_retry_failed', 'ALERT_RETRY_FAILED', error, { status: 'skipped' });
       return true;
     }
   };
@@ -134,8 +155,13 @@ export async function processAsset(asset: ClaimedAsset, dependencies: WorkerDepe
           cloudCover: selected.scene.cloudCover,
           ...(result.status === 'ready' ? {} : { errorCode: 'BASELINE_WARMUP', errorMessage: result.explanation }),
         });
-        if (dependencies.sendAlert !== undefined && result.alertConfirmed) {
-          try { await dependencies.sendAlert(asset, result, selected.scene.sceneId, captureDate, ageHours); } catch { /* Alert delivery is isolated from satellite processing. */ }
+        if (dependencies.sendAlert !== undefined && result.alertConfirmed && captureDate !== '') {
+          try {
+            await dependencies.sendAlert(asset, result, selected.scene.sceneId, captureDate, ageHours);
+          } catch (error: unknown) {
+            // Alert delivery is isolated from satellite processing, but the failure must be visible.
+            await logDeliveryError('alert_delivery_failed', 'ALERT_DELIVERY_FAILED', error, { status: 'failed', sceneId: selected.scene.sceneId, bytesRead: cog.bytesRead });
+          }
         }
       } else {
         const staleMessage = `Stale observation on ${captureDate}: data age ${ageHours === null ? 'unknown' : ageHours.toFixed(1)} hours exceeds the ${thresholds.maxObservationAgeHours}-hour limit. No alert was generated.`;
@@ -174,9 +200,20 @@ export async function processAsset(asset: ClaimedAsset, dependencies: WorkerDepe
     await schedule(true);
     return { assetId: asset.id, status: 'complete', result };
   } catch (error: unknown) {
-    const errorCode = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : error instanceof Error ? error.name : 'WORKER_ERROR';
-    const errorMessage = error instanceof Error ? error.message : 'Unknown worker error';
-    await dependencies.updateAsset(asset.id, { status: 'failed', errorMessage });
+    const errorCode = stableErrorCode(error, 'WORKER_ERROR');
+    const errorMessage = stableErrorMessage(error);
+    const patch: AssetUpdatePatch = { status: 'failed', errorMessage };
+    // Recompute freshness from the last usable observation so a failing asset does not keep a
+    // stale "current" badge past the maximum observation age.
+    try {
+      const history = await dependencies.loadHistory(asset.id);
+      const lastUsable = latestUsableObservedAt(history);
+      patch.dataFreshness = assetFreshness(lastUsable, now(), thresholds.maxObservationAgeHours);
+      patch.lastUsableObservedAt = lastUsable;
+    } catch (freshnessError: unknown) {
+      console.error(JSON.stringify({ event: 'freshness_recompute_failed', assetId: asset.id, code: stableErrorCode(freshnessError, 'FRESHNESS_RECOMPUTE_FAILED'), error: stableErrorMessage(freshnessError) }));
+    }
+    await dependencies.updateAsset(asset.id, patch);
     await dependencies.writeLog({ assetId: asset.id, status: 'failed', processingTimeMs: now().getTime() - started, errorCode, errorMessage });
     await dependencies.updateSchedule(asset.id, false, asset.refresh_frequency_days, workerId, now(), thresholds.shortRetryDelayHours);
     return { assetId: asset.id, status: 'failed', errorCode };

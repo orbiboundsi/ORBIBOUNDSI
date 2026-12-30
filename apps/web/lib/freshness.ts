@@ -4,6 +4,23 @@ export function normalizeDataFreshness(value: string | null | undefined): DataFr
   return value === 'current' || value === 'stale' ? value : 'unavailable';
 }
 
+/** Default dashboard freshness limit. Mirrors MAX_OBSERVATION_AGE_HOURS=144. */
+export const DEFAULT_MAX_OBSERVATION_AGE_HOURS = 144;
+const FUTURE_TOLERANCE_MS = 5 * 60_000;
+
+/**
+ * Compute display freshness from the last usable observation time and the current time, so the
+ * badge ages correctly even when the worker is not running or runs keep failing.
+ */
+export function resolveDisplayFreshness(stored: string | null | undefined, lastUsableObservedAt: string | null | undefined, now: Date, maxObservationAgeHours = DEFAULT_MAX_OBSERVATION_AGE_HOURS): DataFreshness {
+  if (lastUsableObservedAt === null || lastUsableObservedAt === undefined) return 'unavailable';
+  const capturedAt = new Date(lastUsableObservedAt).getTime();
+  if (Number.isNaN(capturedAt) || Number.isNaN(now.getTime())) return 'unavailable';
+  if (capturedAt - now.getTime() > FUTURE_TOLERANCE_MS) return 'unavailable';
+  const ageHours = Math.max(0, now.getTime() - capturedAt) / 3_600_000;
+  return ageHours <= maxObservationAgeHours ? 'current' : 'stale';
+}
+
 export function dataFreshnessLabel(value: string | null | undefined): string {
   const freshness = normalizeDataFreshness(value);
   if (freshness === 'current') return 'Current data';

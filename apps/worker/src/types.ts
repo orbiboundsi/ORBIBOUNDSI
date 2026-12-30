@@ -66,6 +66,8 @@ export interface WorkerDependencies {
   updateSchedule: (assetId: string, success: boolean, refreshDays: number, workerId: string, now: Date, nextDelayHours?: number) => Promise<void>;
   sendAlert?: (asset: ClaimedAsset, result: AnomalyResult, sceneId: string, observationDate: string, observationAgeHours: number | null) => Promise<void>;
   retryPendingAlerts?: (asset: ClaimedAsset) => Promise<PendingAlertRetryResult>;
+  /** Cross-asset sweep of pending or failed alert emails, run once at the start of each worker run. */
+  sweepPendingAlertEmails?: () => Promise<PendingAlertRetryResult>;
 }
 
 export interface ProcessingLogEntry {

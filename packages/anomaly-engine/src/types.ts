@@ -79,5 +79,5 @@ export type EvidencePayload = Omit<AnomalyResult, 'baselineNdvi' | 'currentNdvi'
   threshold: number;
   dataFreshness: DataFreshness;
   observationAgeHours: number | null;
-  observationDate: string;
+  observationDate: string | null;
 };

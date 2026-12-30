@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import type { AssetResponse, ApiErrorResponse } from '../lib/api';
-import { dataFreshnessLabel, formatObservationCapture, normalizeDataFreshness } from '../lib/freshness';
+import { dataFreshnessLabel, formatObservationCapture, resolveDisplayFreshness } from '../lib/freshness';
 import { riskClass, riskLabel } from '../lib/risk';
 
 interface AssetListResponse {
@@ -67,6 +67,7 @@ export function AssetList(): React.ReactElement {
     );
   }
 
+  const now = new Date();
   return (
     <section className="panel" aria-labelledby="asset-list-title">
       <div className="panel-header">
@@ -107,7 +108,7 @@ export function AssetList(): React.ReactElement {
                   </span>
                 </td>
                 <td>
-                  <span className={`status-badge freshness-${normalizeDataFreshness(asset.dataFreshness)}`}>{dataFreshnessLabel(asset.dataFreshness)}</span>
+                  <span className={`status-badge freshness-${resolveDisplayFreshness(asset.dataFreshness, asset.lastUsableObservedAt, now)}`}>{dataFreshnessLabel(resolveDisplayFreshness(asset.dataFreshness, asset.lastUsableObservedAt, now))}</span>
                   <div className="panel-caption" style={{ marginTop: 6 }}>{formatObservationCapture(asset.lastUsableObservedAt)}</div>
                 </td>
                 <td><span className={`status-badge ${asset.processingStatus}`}>{asset.processingStatus}</span></td>

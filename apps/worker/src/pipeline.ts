@@ -1,28 +1,73 @@
 import { findBandAsset, fetchSatelliteMetadata } from '@orbibound-ai/stac-fetcher';
 import { readCogWindow } from '@orbibound-ai/cog-reader';
-import { DEFAULT_ALERT_EMAIL_RETRY_WINDOW_HOURS, retryPendingAlerts as retryAlertDeliveries, sendAlert, SmtpSender, WebhookSender, type AlertConfig, type AlertHistoryRepository, type AlertSender, type EmailDeliveryOutcome, type SendAlertOptions } from '@orbibound-ai/alert-service';
+import { AlertError, DEFAULT_ALERT_EMAIL_RETRY_WINDOW_HOURS, retryPendingAlerts as retryAlertDeliveries, retryPendingAlertEmails, sendAlert, SmtpSender, WebhookSender, type AlertConfig, type AlertHistoryRepository, type AlertSender, type EmailDeliveryOutcome, type PendingAlertEmail, type RetryPendingAlertsResult, type SendAlertOptions } from '@orbibound-ai/alert-service';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Database } from '@orbibound-ai/database';
 import { claimDueAssets, createAlertHistoryRepository, loadObservations, loadRecordedSceneIds, recordObservation, updateAsset, updateSchedule, writeProcessingLog } from './repository.js';
 import { processBatch } from './processor.js';
-import { DEFAULT_WORKER_THRESHOLDS, type ClaimedAsset, type WorkerDependencies, type WorkerRunSummary, type WorkerThresholds } from './types.js';
+import { DEFAULT_WORKER_THRESHOLDS, type ClaimedAsset, type PendingAlertRetryResult, type WorkerDependencies, type WorkerRunSummary, type WorkerThresholds } from './types.js';
 import { createRunSummary, logRunSummary } from './runner.js';
 
 type WorkerClient = SupabaseClient<Database>;
 interface Polygon { type: 'Polygon'; coordinates: number[][][] }
 
-const NO_NEW_SCENES = 'STAC_NO_SCENES';
+function stableErrorCode(error: unknown, fallback: string): string {
+  if (error instanceof Error && 'code' in error && typeof error.code === 'string') return error.code;
+  return error instanceof Error && error.name.length > 0 ? error.name : fallback;
+}
 
-class CompositeAlertSender implements AlertSender {
+function stableErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return typeof error === 'string' ? error : 'Unknown error';
+}
+
+/** Webhook plus optional SMTP sender. Email enabled without SMTP settings is a configuration error. */
+export class CompositeAlertSender implements AlertSender {
   public constructor(private readonly webhook: WebhookSender, private readonly smtp?: SmtpSender) {}
+  private requireSmtp(config: AlertConfig): SmtpSender | undefined {
+    if (!config.emailEnabled) return undefined;
+    if (this.smtp === undefined) throw new AlertError('ALERT_CONFIG_INVALID', 'Email alerts are enabled but SMTP is not configured');
+    return this.smtp;
+  }
   public async send(event: Parameters<AlertSender['send']>[0], config: AlertConfig): Promise<{ webhookDelivered: boolean; emailSent: boolean; webhookError: string | null; emailError: string | null; emailMessageId: string | null }> {
+    const smtp = this.requireSmtp(config);
     const webhookResult = await this.webhook.send(event, config);
-    const emailResult: EmailDeliveryOutcome = this.smtp === undefined ? { emailSent: false, emailError: null, emailMessageId: null } : await this.smtp.sendEmail(event, config);
+    const emailResult: EmailDeliveryOutcome = smtp === undefined ? { emailSent: false, emailError: null, emailMessageId: null } : await smtp.sendEmail(event, config);
     return { webhookDelivered: webhookResult.webhookDelivered, emailSent: emailResult.emailSent, webhookError: webhookResult.webhookError, emailError: emailResult.emailError, emailMessageId: emailResult.emailMessageId };
   }
   public async sendEmail(event: Parameters<AlertSender['send']>[0], config: AlertConfig): Promise<EmailDeliveryOutcome> {
-    if (this.smtp === undefined) return { emailSent: false, emailError: null, emailMessageId: null };
-    return this.smtp.sendEmail(event, config);
+    const smtp = this.requireSmtp(config);
+    if (smtp === undefined) return { emailSent: false, emailError: null, emailMessageId: null };
+    return smtp.sendEmail(event, config);
+  }
+}
+
+/**
+ * Run the cross-asset pending-email sweep. Rows are leased and fenced in the database, so this is
+ * safe to call from every worker run and recovers rows left by crashed workers after lease expiry.
+ */
+export async function sweepAlertEmails(history: AlertHistoryRepository, sender: AlertSender, config: AlertConfig, thresholds: WorkerThresholds = DEFAULT_WORKER_THRESHOLDS, now = new Date()): Promise<PendingAlertRetryResult> {
+  const result: RetryPendingAlertsResult = await retryPendingAlertEmails(config, sender, history, {
+    now,
+    emailRetryWindowHours: thresholds.alertEmailRetryWindowHours,
+    leaseMinutes: 5,
+    onError: (error: unknown, pending: PendingAlertEmail) => {
+      console.error(JSON.stringify({ event: 'alert_email_retry_failed', assetId: pending.asset.id, alertId: pending.row.id, code: stableErrorCode(error, 'ALERT_EMAIL_RETRY_FAILED'), error: stableErrorMessage(error) }));
+    },
+  });
+  return { attempted: result.attempted, delivered: result.delivered, failed: result.failed };
+}
+
+/** Sweep at run start. A sweep failure is logged and must not stop asset processing. */
+export async function runPendingAlertSweep(dependencies: WorkerDependencies, workerId: string): Promise<PendingAlertRetryResult | null> {
+  if (dependencies.sweepPendingAlertEmails === undefined) return null;
+  try {
+    const result = await dependencies.sweepPendingAlertEmails();
+    console.info(JSON.stringify({ event: 'alert_email_sweep_finished', workerId, ...result }));
+    return result;
+  } catch (error: unknown) {
+    console.error(JSON.stringify({ event: 'alert_email_sweep_failed', workerId, code: stableErrorCode(error, 'ALERT_EMAIL_SWEEP_FAILED'), error: stableErrorMessage(error) }));
+    return null;
   }
 }
 
@@ -78,7 +123,8 @@ export function createDependencies(client: WorkerClient, apiUrl: string, collect
         selected.redEdgeHref = redEdge.href;
         return selected;
       });
-      if (candidates.length === 0) throw Object.assign(new Error(NO_NEW_SCENES), { code: NO_NEW_SCENES });
+      // No unrecorded scenes is a normal state between satellite passes. Return an empty list so
+      // the processor takes the skipped NO_NEW_USABLE_SCENE path instead of failing the asset.
       return candidates;
     },
     readCog: async (asset, scene) => {
@@ -115,14 +161,18 @@ export function createDependencies(client: WorkerClient, apiUrl: string, collect
         { now: new Date(), emailRetryWindowHours: thresholds.alertEmailRetryWindowHours ?? DEFAULT_ALERT_EMAIL_RETRY_WINDOW_HOURS, leaseMinutes: 5 },
       );
     },
+    sweepPendingAlertEmails: async () => sweepAlertEmails(history, sender, alertConfig(), thresholds, new Date()),
   };
 }
 
 export async function claimAndProcess(client: WorkerClient, apiUrl: string, collection = 'sentinel-2-l2a', workerId?: string, maxAssets = 50, staleAfterMinutes = 30, thresholds: WorkerThresholds = DEFAULT_WORKER_THRESHOLDS): Promise<WorkerRunSummary> {
   const startedAt = new Date();
   const id = workerId ?? `worker-${process.pid}`;
-  const assets = await claimDueAssets(client, id, maxAssets, staleAfterMinutes);
   const dependencies = createDependencies(client, apiUrl, collection, id, thresholds);
+  // Retry pending alert emails across all assets at the start of every run, independent of each
+  // asset's refresh schedule. This also recovers rows left leased by a crashed worker.
+  await runPendingAlertSweep(dependencies, id);
+  const assets = await claimDueAssets(client, id, maxAssets, staleAfterMinutes);
   const outcomes = await processBatch(assets, dependencies);
   const summary = createRunSummary(id, startedAt, new Date(), assets.length, outcomes);
   logRunSummary(summary);

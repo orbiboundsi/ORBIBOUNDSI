@@ -208,12 +208,80 @@ test('case 9: no new usable scene schedules the short retry, not the full refres
   assert.equal(harness.observations.filter((scene) => scene.sceneId === 'S2B_cloudy' && scene.isUsable === false).length, 1);
 });
 
-test('case 9b: STAC_NO_SCENES also schedules the short retry', async () => {
-  const harness = deps({ candidates: async () => { throw Object.assign(new Error('STAC_NO_SCENES'), { code: 'STAC_NO_SCENES' }); }, outputs: {} });
+test('case 9b: no unrecorded scenes is a normal skip with short retry and freshness update', async () => {
+  // STAC only returned already-recorded scenes, so fetchMetadata returns an empty candidate list.
+  const harness = deps({ candidates: [], outputs: {}, history: agriHistory() });
+  const result = await processAsset(asset, harness.deps);
+  assert.equal(result.status, 'ready');
+  assert.equal(result.errorCode, 'NO_NEW_USABLE_SCENE');
+  assert.equal(harness.schedules[0]?.success, true);
+  assert.equal(harness.schedules[0]?.nextDelayHours, 24);
+  const skipped = harness.logs.find((entry) => entry.errorCode === 'NO_NEW_USABLE_SCENE');
+  assert.ok(skipped !== undefined);
+  assert.equal(skipped.status, 'skipped');
+  assert.equal(lastPatch(harness).dataFreshness, 'current');
+  assert.equal(lastPatch(harness).lastUsableObservedAt, '2026-12-03T00:00:00Z');
+});
+
+test('F-04: the failure path recomputes freshness from the last usable observation', async () => {
+  const harness = deps({
+    candidates: async () => { throw Object.assign(new Error('timeout'), { code: 'STAC_API_TIMEOUT' }); },
+    outputs: {},
+    history: agriHistory(),
+    now: new Date('2026-12-12T00:00:00Z'),
+  });
   const result = await processAsset(asset, harness.deps);
   assert.equal(result.status, 'failed');
-  assert.equal(result.errorCode, 'STAC_NO_SCENES');
+  assert.equal(lastPatch(harness).status, 'failed');
+  assert.equal(lastPatch(harness).dataFreshness, 'stale', 'a failing asset does not keep a current badge past max age');
+  assert.equal(lastPatch(harness).lastUsableObservedAt, '2026-12-03T00:00:00Z');
+});
+
+test('F-07: an alert delivery error is logged with a stable code and a processing log entry', async () => {
+  const harness = deps({
+    candidates: [candidate('S2A_fresh', '2026-12-04T00:00:00Z', 5)],
+    outputs: { S2A_fresh: agriScene('S2A_fresh', '2026-12-04T00:00:00Z') },
+    history: agriHistory(),
+    overrides: {
+      sendAlert: async () => { throw Object.assign(new Error('Email alerts are enabled but SMTP is not configured'), { code: 'ALERT_CONFIG_INVALID' }); },
+    },
+  });
+  const original = console.error;
+  const lines: string[] = [];
+  console.error = (line: string) => { lines.push(line); };
+  try {
+    const result = await processAsset(asset, harness.deps);
+    assert.equal(result.status, 'ready', 'alert delivery failure does not fail satellite processing');
+  } finally {
+    console.error = original;
+  }
+  const failureLog = harness.logs.find((entry) => entry.errorCode === 'ALERT_CONFIG_INVALID');
+  assert.ok(failureLog !== undefined);
+  assert.equal(failureLog.status, 'failed');
+  assert.equal(failureLog.sceneId, 'S2A_fresh');
+  assert.ok(lines.some((line) => line.includes('"event":"alert_delivery_failed"') && line.includes('ALERT_CONFIG_INVALID')));
+});
+
+test('F-07: a pending-alert retry error is logged and keeps the short retry', async () => {
+  const harness = deps({
+    candidates: [candidate('S2A_fresh', '2026-12-04T00:00:00Z', 5)],
+    outputs: { S2A_fresh: agriScene('S2A_fresh', '2026-12-04T00:00:00Z') },
+    history: agriHistory(),
+    overrides: { retryPendingAlerts: async () => { throw Object.assign(new Error('database unavailable'), { code: 'ALERT_DB_UNAVAILABLE' }); } },
+  });
+  const original = console.error;
+  const lines: string[] = [];
+  console.error = (line: string) => { lines.push(line); };
+  try {
+    await processAsset(asset, harness.deps);
+  } finally {
+    console.error = original;
+  }
   assert.equal(harness.schedules[0]?.nextDelayHours, 24);
+  const retryLog = harness.logs.find((entry) => entry.errorCode === 'ALERT_DB_UNAVAILABLE');
+  assert.ok(retryLog !== undefined);
+  assert.equal(retryLog.status, 'skipped');
+  assert.ok(lines.some((line) => line.includes('"event":"alert_retry_failed"') && line.includes('ALERT_DB_UNAVAILABLE')));
 });
 
 test('case 10: a stale current observation makes no alert call, logs a stale skip and keeps the stored score', async () => {

@@ -48,10 +48,21 @@ The database claim RPC is still authoritative. It uses row-level locking and `SK
 ### Freshness, retries and email delivery
 
 - The worker runs every 15 minutes and claims schedules whose `next_run_at` is due. A 24-hour short retry (`SHORT_RETRY_DELAY_HOURS`) is therefore picked up by the first run after `next_run_at`, plus the existing 0-3 hour jitter.
-- Full refresh (`refresh_frequency_days`) is only scheduled after a current usable observation is scored. No new usable scene, a stale observation or a processing failure schedules the short retry.
+- Full refresh (`refresh_frequency_days`) is only scheduled after a current usable observation is scored. No new usable scene, no unrecorded STAC scene, a stale observation or a processing failure schedules the short retry.
+- If STAC returns only already-recorded scenes, the run is a normal `NO_NEW_USABLE_SCENE` skip. It is not an asset failure. The candidate search is one newest-first page of `STAC_CANDIDATE_LIMIT` scenes with no pagination. If every scene on that page is already recorded, older unrecorded scenes inside the window are not examined.
 - Cloudy scenes are recorded as processed with `is_usable = false`. They are never selected again and never enter the usable baseline.
-- An observation older than `MAX_OBSERVATION_AGE_HOURS` is logged as `STALE_OBSERVATION`, sends no alert, and keeps the last known risk score and scene. Dashboard freshness shows `current`, `stale` or `unavailable`.
-- Alert detection is one `alert_history` row per field and UTC observation date. Email delivery state is stored on that row. Failed email is retried on later visits to the field inside `ALERT_EMAIL_RETRY_WINDOW_HOURS` with a 5-minute lease. Email delivery is at-least-once: a timeout after the mail server accepted the message can produce a duplicate email on retry.
+- An observation older than `MAX_OBSERVATION_AGE_HOURS` is logged as `STALE_OBSERVATION`, sends no alert, and keeps the last known risk score and scene. A capture timestamp more than 5 minutes after the evaluation clock is treated as invalid and unavailable.
+- Dashboard freshness shows `current`, `stale` or `unavailable`. The worker recomputes freshness from the last usable observation on the failure path. The dashboard also computes display freshness from `last_usable_observed_at` and the current time, so a failing worker cannot keep a stale `current` badge.
+- At the start of every worker run, a small cross-asset sweep retries pending or failed alert emails that are still inside `ALERT_EMAIL_RETRY_WINDOW_HOURS`. This does not depend on the asset refresh schedule. It also recovers rows left leased by a crashed worker after the 5-minute lease expires.
+- Alert detection is one `alert_history` row per field and UTC observation date. Email delivery state is stored on that row. The email claim is leased with database time and increments `email_attempts`. The delivery result update is conditional on that attempt number, so a worker whose lease expired cannot overwrite a newer result. Email delivery is at-least-once: a timeout after the mail server accepted the message can produce a duplicate email on retry.
+- Email enabled without SMTP settings is a configuration error (`ALERT_CONFIG_INVALID`), not a silent failed attempt. Alert delivery, retry and persistence errors are logged as structured JSON events (`alert_delivery_failed`, `alert_retry_failed`, `alert_email_retry_failed`) with a stable code. Processor alert errors also write a `processing_logs` entry.
+
+## Migration notes for 20261229120000_freshness_and_alert_reliability
+
+- Apply during a low-traffic window. The backfill takes row locks and the unique index build blocks writes until it finishes. Re-runs drop and re-add check constraints, which revalidates the table under an exclusive lock.
+- Re-runs check both new columns in each sentinel, so a partial manual add is repaired. Lease timestamps use database time (`now()`).
+- There is no automatic down migration. Rollback steps are in the migration header comment. Legacy duplicate `alert_history` rows that the migration set to `observation_date = NULL` cannot be restored automatically; their original UTC date mapping is lost unless re-derived from `asset_observations` by `(asset_id, scene_id)`. Stop the worker before rolling back code.
+- Generated database types (`packages/database/src/generated.ts`) are not updated in this PR. After the migration is applied to the target database, regenerate them with `npx supabase gen types typescript --project-id <project-ref> --schema public > packages/database/src/generated.ts` and remove the narrow casts. Do not merge generated types that expect columns production does not have yet.
 
 ## Run evidence
 

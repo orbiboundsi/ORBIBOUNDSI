@@ -47,5 +47,5 @@ export interface AlertSender {
   sendEmail?(event: AlertEvent, config: AlertConfig): Promise<EmailDeliveryOutcome>;
 }
 
-export type AlertErrorCode = 'ALERT_WEBHOOK_TIMEOUT' | 'ALERT_WEBHOOK_FAILED' | 'ALERT_EMAIL_TIMEOUT' | 'ALERT_EMAIL_FAILED' | 'ALERT_CONFIG_INVALID' | 'ALERT_DUPLICATE'
+export type AlertErrorCode = 'ALERT_WEBHOOK_TIMEOUT' | 'ALERT_WEBHOOK_FAILED' | 'ALERT_EMAIL_TIMEOUT' | 'ALERT_EMAIL_FAILED' | 'ALERT_CONFIG_INVALID' | 'ALERT_DUPLICATE' | 'ALERT_INVALID_OBSERVATION_DATE' | 'ALERT_DELIVERY_FENCED'
 export class AlertError extends Error { public constructor(public readonly code: AlertErrorCode, message: string, public readonly cause?: unknown) { super(message); this.name = 'AlertError'; } }

@@ -15,6 +15,7 @@ export type {
   AlertDetectionInput,
   AlertHistoryRepository,
   AlertHistoryRow,
+  PendingAlertEmail,
   RetryPendingAlertsOptions,
   RetryPendingAlertsResult,
   SendAlertOptions,
