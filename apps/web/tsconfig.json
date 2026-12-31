@@ -23,6 +23,7 @@
     "next-env.d.ts",
     ".next/types/**/*.ts",
     "app/**/*.ts",
+    "components/reactbits/**/*.tsx",
     "lib/**/*.ts",
     "tests/**/*.ts"
   ],
