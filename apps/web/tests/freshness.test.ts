@@ -23,6 +23,7 @@ test('display freshness is computed from the last usable observation time and th
   assert.equal(resolveDisplayFreshness('current', '2026-12-30T00:00:00Z', now), 'unavailable', 'a future capture is not current');
   assert.equal(resolveDisplayFreshness('current', '2026-12-29T00:02:00Z', now), 'current', 'small clock skew stays within tolerance');
   assert.equal(resolveDisplayFreshness('stale', null, now), 'unavailable');
+  assert.equal(resolveDisplayFreshness('current', '2026-12-25T00:00:00Z', now, 72), 'stale', 'the configured maximum age is used');
 });
 
 test('shows observation age in hours and days', () => {

@@ -110,6 +110,22 @@ test('F-02/F-07: a run-start sweep failure is logged and does not stop the run',
   }
 });
 
+test('regression: missing SMTP settings still delivers the webhook before the configuration error', async () => {
+  let webhookCalls = 0;
+  const webhook = {
+    send: async () => { webhookCalls += 1; return { webhookDelivered: true, emailSent: false, webhookError: null, emailError: null, emailMessageId: null }; },
+  } as unknown as WebhookSender;
+  const sender = new CompositeAlertSender(webhook);
+  const event = {
+    asset: { id: 'asset-1', assetName: 'Field', threshold: 75 },
+    result: { riskScore: 86, explanation: 'High anomaly' },
+    sceneId: 'scene-1', observationDate: '2026-12-04', observationAgeHours: 2, triggeredAt: '2026-12-05T00:00:00Z',
+  };
+  const config: AlertConfig = { webhookEnabled: true, emailEnabled: true, emailRecipients: ['ops@example.test'], webhookUrl: 'https://hooks.example.test/alert' };
+  await assert.rejects(() => sender.send(event, config), (error: unknown) => error instanceof AlertError && error.code === 'ALERT_CONFIG_INVALID');
+  assert.equal(webhookCalls, 1, 'the webhook is delivered even when SMTP settings are missing');
+});
+
 test('F-07: email enabled without SMTP configuration is a configuration error, not a silent failed attempt', async () => {
   const sender = new CompositeAlertSender(new WebhookSender());
   const event = {

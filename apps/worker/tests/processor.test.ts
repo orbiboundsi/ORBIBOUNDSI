@@ -237,6 +237,23 @@ test('F-04: the failure path recomputes freshness from the last usable observati
   assert.equal(lastPatch(harness).lastUsableObservedAt, '2026-12-03T00:00:00Z');
 });
 
+test('regression: a future capture is logged as invalid future data, not as a stale age', async () => {
+  const future = '2026-12-04T03:00:00Z';
+  const harness = deps({
+    candidates: [candidate('S2A_future', future, 5)],
+    outputs: { S2A_future: agriScene('S2A_future', future) },
+    history: agriHistory(),
+    now: new Date('2026-12-04T02:00:00Z'),
+  });
+  const result = await processAsset(asset, harness.deps);
+  assert.equal(result.errorCode, 'STALE_OBSERVATION');
+  const skipped = harness.logs.find((entry) => entry.errorCode === 'STALE_OBSERVATION');
+  assert.ok(skipped !== undefined);
+  assert.match(skipped.errorMessage ?? '', /Invalid future observation/);
+  assert.doesNotMatch(skipped.errorMessage ?? '', /Stale observation/);
+  assert.equal(harness.alerts.length, 0);
+});
+
 test('F-07: an alert delivery error is logged with a stable code and a processing log entry', async () => {
   const harness = deps({
     candidates: [candidate('S2A_fresh', '2026-12-04T00:00:00Z', 5)],

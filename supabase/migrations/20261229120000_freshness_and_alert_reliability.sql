@@ -10,8 +10,8 @@
 --   * The DROP CONSTRAINT / ADD CONSTRAINT blocks outside the DO block revalidate the full table
 --     under an ACCESS EXCLUSIVE lock on every re-run. On large tables, schedule a maintenance
 --     window for the first apply or the re-run.
---   * Re-run checks both new columns in each sentinel. A partial manual add of only one column is
---     detected and the missing sibling columns are added.
+--   * Re-run checks all new columns in each sentinel. A partial manual add is detected and the
+--     missing columns are added.
 --
 -- Rollback notes (manual, by an operator):
 --   * There is no automatic down migration. Before rolling back code, stop the worker so no new
@@ -19,7 +19,9 @@
 --   * Legacy alert_history duplicate rows that were assigned observation_date = NULL to satisfy the
 --     unique index CANNOT be restored from this migration; their original UTC date mapping is lost
 --     unless it is re-derived from public.asset_observations by (asset_id, scene_id).
---   * To remove the schema objects, run in this order: DROP FUNCTION IF EXISTS
+--   * To remove the schema objects, run in this order: DROP TRIGGER IF EXISTS
+--     alert_history_set_observation_fields ON public.alert_history; DROP FUNCTION IF EXISTS
+--     public.set_alert_history_observation_fields(); DROP FUNCTION IF EXISTS
 --     public.claim_alert_email_attempt(uuid, interval); DROP INDEX IF EXISTS
 --     public.alert_history_pending_email_idx; DROP INDEX IF EXISTS
 --     public.alert_history_asset_observation_date_uidx; ALTER TABLE public.alert_history DROP
@@ -42,13 +44,10 @@ DECLARE
 BEGIN
   -- 1a. Asset freshness state derived from the newest usable observation.
   -- Check both new columns so a partial manual add still completes the missing sibling.
-  SELECT EXISTS (
-    SELECT 1 FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'monitored_assets' AND column_name = 'data_freshness'
-  ) AND EXISTS (
-    SELECT 1 FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'monitored_assets' AND column_name = 'last_usable_observed_at'
-  ) INTO had_asset_freshness;
+  SELECT count(*) = 2 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'monitored_assets'
+      AND column_name IN ('data_freshness', 'last_usable_observed_at')
+  INTO had_asset_freshness;
 
   IF NOT had_asset_freshness THEN
     ALTER TABLE public.monitored_assets
@@ -57,9 +56,11 @@ BEGIN
 
     -- Backfill the newest usable observation per asset. The 144 hour cut-off mirrors the approved
     -- default MAX_OBSERVATION_AGE_HOURS; the worker recomputes freshness with its configured value.
+    -- A capture more than 5 minutes in the future is invalid and must not be current (F-01).
     UPDATE public.monitored_assets a
     SET last_usable_observed_at = latest.observed_at,
         data_freshness = CASE
+          WHEN latest.observed_at > now() + interval '5 minutes' THEN 'unavailable'
           WHEN latest.observed_at >= now() - interval '144 hours' THEN 'current'
           ELSE 'stale'
         END
@@ -73,14 +74,11 @@ BEGIN
   END IF;
 
   -- 1b. Alert history: separate detection state from email delivery state.
-  -- Check both the date column and the delivery status column so partial state is repaired.
-  SELECT EXISTS (
-    SELECT 1 FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'alert_history' AND column_name = 'observation_date'
-  ) AND EXISTS (
-    SELECT 1 FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'alert_history' AND column_name = 'email_status'
-  ) INTO had_alert_delivery;
+  -- Check all seven new columns so a partial manual add is repaired.
+  SELECT count(*) = 7 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'alert_history'
+      AND column_name IN ('observation_date', 'observed_at', 'email_status', 'email_attempts', 'last_email_attempt_at', 'email_sent_at', 'email_message_id')
+  INTO had_alert_delivery;
 
   IF NOT had_alert_delivery THEN
     ALTER TABLE public.alert_history
@@ -178,6 +176,40 @@ CREATE UNIQUE INDEX IF NOT EXISTS alert_history_asset_observation_date_uidx
 CREATE INDEX IF NOT EXISTS alert_history_pending_email_idx
   ON public.alert_history (asset_id, triggered_at)
   WHERE email_sent = false AND email_status IN ('pending', 'failed');
+
+-- ---------------------------------------------------------------------------
+-- 2b. Rollout hardening: fill observation fields for rows written by an old worker.
+-- ---------------------------------------------------------------------------
+-- During rollout an old worker can insert alert_history without the new columns, which would leave
+-- observation_date NULL and hide the row from new-worker dedupe and email retries. Fill the capture
+-- date from asset_observations (fallback: UTC date of triggered_at) when the insert leaves it NULL.
+CREATE OR REPLACE FUNCTION public.set_alert_history_observation_fields()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+BEGIN
+  IF NEW.observation_date IS NULL THEN
+    SELECT (o.observed_at AT TIME ZONE 'UTC')::date, o.observed_at
+      INTO NEW.observation_date, NEW.observed_at
+    FROM public.asset_observations o
+    WHERE o.asset_id = NEW.asset_id
+      AND o.scene_id = NEW.scene_id
+    LIMIT 1;
+    IF NEW.observation_date IS NULL THEN
+      NEW.observation_date := (COALESCE(NEW.triggered_at, now()) AT TIME ZONE 'UTC')::date;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS alert_history_set_observation_fields ON public.alert_history;
+
+CREATE TRIGGER alert_history_set_observation_fields
+  BEFORE INSERT ON public.alert_history
+  FOR EACH ROW
+  EXECUTE FUNCTION public.set_alert_history_observation_fields();
 
 -- ---------------------------------------------------------------------------
 -- 3. Leased email attempt claim (compare-and-swap in one statement).

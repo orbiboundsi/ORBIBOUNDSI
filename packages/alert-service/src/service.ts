@@ -268,6 +268,7 @@ export async function retryPendingAlertEmails(config: AlertConfig, sender: Alert
       attempted += 1;
       if (result.outcome === 'delivered') delivered += 1; else failed += 1;
     } catch (error: unknown) {
+      attempted += 1;
       failed += 1;
       options.onError?.(error, pending);
     }

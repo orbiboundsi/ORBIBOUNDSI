@@ -1,4 +1,4 @@
-import { buildAgricultureSignal, computeRiskScore, DEFAULT_MAX_CLOUD_COVER, isUsableObservation, observationAgeHours, type AnomalyResult, type DataFreshness, type SceneData } from '@orbibound-ai/anomaly-engine';
+import { buildAgricultureSignal, computeRiskScore, DEFAULT_MAX_CLOUD_COVER, FUTURE_OBSERVATION_TOLERANCE_MINUTES, isUsableObservation, observationAgeHours, type AnomalyResult, type DataFreshness, type SceneData } from '@orbibound-ai/anomaly-engine';
 import { DEFAULT_WORKER_THRESHOLDS, type AssetUpdatePatch, type ClaimedAsset, type ProcessingOutcome, type SelectedScene, type WorkerDependencies, type WorkerProcessingStatus } from './types.js';
 
 /** Newest usable capture timestamp on record; null when the field has no usable observation. */
@@ -164,7 +164,9 @@ export async function processAsset(asset: ClaimedAsset, dependencies: WorkerDepe
           }
         }
       } else {
-        const staleMessage = `Stale observation on ${captureDate}: data age ${ageHours === null ? 'unknown' : ageHours.toFixed(1)} hours exceeds the ${thresholds.maxObservationAgeHours}-hour limit. No alert was generated.`;
+        const staleMessage = ageHours === null
+          ? `Invalid future observation on ${captureDate}: the capture timestamp is more than ${FUTURE_OBSERVATION_TOLERANCE_MINUTES} minutes ahead of the evaluation clock. No alert was generated.`
+          : `Stale observation on ${captureDate}: data age ${ageHours.toFixed(1)} hours exceeds the ${thresholds.maxObservationAgeHours}-hour limit. No alert was generated.`;
         await dependencies.writeLog({
           assetId: asset.id,
           status: 'skipped',

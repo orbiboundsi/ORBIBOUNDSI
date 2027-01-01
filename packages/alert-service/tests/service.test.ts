@@ -289,6 +289,18 @@ test('F-06: a stale attempt cannot overwrite a newer delivery result', async () 
   assert.equal(history.rows[0]?.emailAttempts, 2, 'the newer claim is not overwritten');
 });
 
+test('regression: a sweep row error is counted as attempted and failed', async () => {
+  const history = new MemoryAlertHistory();
+  await sendAlert(asset, result, 'scene-1', emailConfig, recordingSender({ email: 'fail' }).sender, history, TRIGGERED_AT, options());
+  const later = new Date(TRIGGERED_AT.getTime() + 6 * 60_000);
+  history.currentTime = later;
+  history.claimEmailAttempt = async () => { throw new Error('database unavailable'); };
+  const errors: unknown[] = [];
+  const outcome = await retryPendingAlertEmails(emailConfig, recordingSender({ email: 'ok' }).sender, history, { now: later, emailRetryWindowHours: 48, leaseMinutes: 5, onError: (error) => { errors.push(error); } });
+  assert.deepEqual(outcome, { attempted: 1, delivered: 0, failed: 1 });
+  assert.equal(errors.length, 1);
+});
+
 test('F-07: a sender configuration error propagates and leaves the row pending', async () => {
   const history = new MemoryAlertHistory();
   const misconfigured: AlertSender = { send: async () => { throw new AlertError('ALERT_CONFIG_INVALID', 'Email alerts are enabled but SMTP is not configured'); } };

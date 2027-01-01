@@ -30,8 +30,10 @@ export class CompositeAlertSender implements AlertSender {
     return this.smtp;
   }
   public async send(event: Parameters<AlertSender['send']>[0], config: AlertConfig): Promise<{ webhookDelivered: boolean; emailSent: boolean; webhookError: string | null; emailError: string | null; emailMessageId: string | null }> {
-    const smtp = this.requireSmtp(config);
+    // Send the webhook before validating SMTP settings. A missing SMTP configuration must not
+    // block or lose the webhook channel; the configuration error is raised after webhook delivery.
     const webhookResult = await this.webhook.send(event, config);
+    const smtp = this.requireSmtp(config);
     const emailResult: EmailDeliveryOutcome = smtp === undefined ? { emailSent: false, emailError: null, emailMessageId: null } : await smtp.sendEmail(event, config);
     return { webhookDelivered: webhookResult.webhookDelivered, emailSent: emailResult.emailSent, webhookError: webhookResult.webhookError, emailError: emailResult.emailError, emailMessageId: emailResult.emailMessageId };
   }
