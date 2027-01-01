@@ -11,7 +11,7 @@ interface ClaimedAssetRow { asset_id: string; user_id: string; asset_name: strin
 interface AlertHistoryDbRow {
   id: string; asset_id: string; scene_id: string; observation_date: string | null; observed_at: string | null;
   risk_score: number; threshold: number; explanation: string; dedupe_key: string; triggered_at: string;
-  webhook_delivered: boolean; webhook_error: string | null; email_sent: boolean; email_error: string | null;
+  webhook_delivered: boolean; webhook_error: string | null; webhook_delivered_at: string | null; email_sent: boolean; email_error: string | null;
   email_status: string; email_attempts: number; last_email_attempt_at: string | null; email_sent_at: string | null; email_message_id: string | null;
 }
 
@@ -123,6 +123,7 @@ function mapAlertRow(row: AlertHistoryDbRow): AlertHistoryRow {
     triggeredAt: row.triggered_at,
     webhookDelivered: row.webhook_delivered,
     webhookError: row.webhook_error,
+    webhookDeliveredAt: row.webhook_delivered_at,
     emailSent: row.email_sent,
     emailError: row.email_error,
     emailStatus: row.email_status as EmailDeliveryStatus,
@@ -154,6 +155,7 @@ export function createAlertHistoryRepository(client: Client): AlertHistoryReposi
         dedupe_key: entry.dedupeKey,
         triggered_at: entry.triggeredAt,
         webhook_delivered: false,
+        webhook_delivered_at: null,
         email_sent: false,
         email_error: null,
         email_status: 'pending',
@@ -195,6 +197,7 @@ export function createAlertHistoryRepository(client: Client): AlertHistoryReposi
       };
       if (update.webhookDelivered !== undefined) values.webhook_delivered = update.webhookDelivered;
       if (update.webhookError !== undefined) values.webhook_error = update.webhookError;
+      if (update.webhookDeliveredAt !== undefined) values.webhook_delivered_at = update.webhookDeliveredAt;
       const { data, error } = await alerts.from('alert_history').update(values).eq('id', id).eq('email_attempts', update.expectedAttempts).select('id');
       if (error) throw error;
       if (!Array.isArray(data) || data.length === 0) throw Object.assign(new Error('ALERT_DELIVERY_FENCED: the email attempt lease was lost before the result was saved'), { code: 'ALERT_DELIVERY_FENCED' });

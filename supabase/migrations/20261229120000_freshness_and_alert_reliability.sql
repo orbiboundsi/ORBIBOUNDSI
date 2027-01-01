@@ -10,8 +10,9 @@
 --   * The DROP CONSTRAINT / ADD CONSTRAINT blocks outside the DO block revalidate the full table
 --     under an ACCESS EXCLUSIVE lock on every re-run. On large tables, schedule a maintenance
 --     window for the first apply or the re-run.
---   * Re-run checks all new columns in each sentinel. A partial manual add is detected and the
---     missing columns are added.
+--   * Re-run checks all new columns in each sentinel, including type and nullability. A partial
+--     manual add is detected and the missing columns are added. An existing guarded column with a
+--     different type or nullability stops the migration before any backfill can run again.
 --
 -- Rollback notes (manual, by an operator):
 --   * There is no automatic down migration. Before rolling back code, stop the worker so no new
@@ -26,8 +27,9 @@
 --     public.alert_history_pending_email_idx; DROP INDEX IF EXISTS
 --     public.alert_history_asset_observation_date_uidx; ALTER TABLE public.alert_history DROP
 --     CONSTRAINT IF EXISTS alert_history_email_attempts_non_negative, DROP CONSTRAINT IF EXISTS
---     alert_history_email_status_allowed, DROP COLUMN IF EXISTS email_message_id, DROP COLUMN IF
---     EXISTS email_sent_at, DROP COLUMN IF EXISTS last_email_attempt_at, DROP COLUMN IF EXISTS
+--     alert_history_email_status_allowed, DROP COLUMN IF EXISTS webhook_delivered_at, DROP COLUMN
+--     IF EXISTS email_message_id, DROP COLUMN IF EXISTS email_sent_at, DROP COLUMN IF EXISTS
+--     last_email_attempt_at, DROP COLUMN IF EXISTS
 --     email_attempts, DROP COLUMN IF EXISTS email_status, DROP COLUMN IF EXISTS observed_at, DROP
 --     COLUMN IF EXISTS observation_date; ALTER TABLE public.monitored_assets DROP CONSTRAINT IF
 --     EXISTS monitored_assets_data_freshness_allowed, DROP COLUMN IF EXISTS data_freshness, DROP
@@ -41,9 +43,39 @@ DO $$
 DECLARE
   had_asset_freshness boolean;
   had_alert_delivery boolean;
+  invalid_columns text;
 BEGIN
+  -- Guarded columns must have the expected type, width and nullability. Do not run the backfill
+  -- again on a re-run when an existing column has a different definition: stop first.
+  SELECT string_agg(format('%s.%s', e.table_name, e.column_name), ', ')
+    INTO invalid_columns
+  FROM (VALUES
+    ('monitored_assets', 'last_usable_observed_at', 'timestamp with time zone', NULL::integer, 'YES'),
+    ('monitored_assets', 'data_freshness', 'character varying', 12, 'NO'),
+    ('alert_history', 'observation_date', 'date', NULL::integer, 'YES'),
+    ('alert_history', 'observed_at', 'timestamp with time zone', NULL::integer, 'YES'),
+    ('alert_history', 'email_status', 'character varying', 12, 'NO'),
+    ('alert_history', 'email_attempts', 'integer', NULL::integer, 'NO'),
+    ('alert_history', 'last_email_attempt_at', 'timestamp with time zone', NULL::integer, 'YES'),
+    ('alert_history', 'email_sent_at', 'timestamp with time zone', NULL::integer, 'YES'),
+    ('alert_history', 'email_message_id', 'text', NULL::integer, 'YES'),
+    ('alert_history', 'webhook_delivered_at', 'timestamp with time zone', NULL::integer, 'YES')
+  ) AS e(table_name, column_name, data_type, char_len, is_nullable)
+  JOIN information_schema.columns c
+    ON c.table_schema = 'public'
+   AND c.table_name = e.table_name
+   AND c.column_name = e.column_name
+  WHERE c.data_type <> e.data_type
+     OR c.character_maximum_length IS DISTINCT FROM e.char_len
+     OR c.is_nullable <> e.is_nullable;
+
+  IF invalid_columns IS NOT NULL THEN
+    RAISE EXCEPTION 'Migration stopped: guarded columns have an unexpected type or nullability: %', invalid_columns;
+  END IF;
+
   -- 1a. Asset freshness state derived from the newest usable observation.
-  -- Check both new columns so a partial manual add still completes the missing sibling.
+  -- Check both new columns so a partial manual add still completes the missing sibling. When all
+  -- columns already exist with the expected definition, the one-time backfill is skipped.
   SELECT count(*) = 2 FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = 'monitored_assets'
       AND column_name IN ('data_freshness', 'last_usable_observed_at')
@@ -74,10 +106,10 @@ BEGIN
   END IF;
 
   -- 1b. Alert history: separate detection state from email delivery state.
-  -- Check all seven new columns so a partial manual add is repaired.
-  SELECT count(*) = 7 FROM information_schema.columns
+  -- Check all eight new columns so a partial manual add is repaired.
+  SELECT count(*) = 8 FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = 'alert_history'
-      AND column_name IN ('observation_date', 'observed_at', 'email_status', 'email_attempts', 'last_email_attempt_at', 'email_sent_at', 'email_message_id')
+      AND column_name IN ('observation_date', 'observed_at', 'email_status', 'email_attempts', 'last_email_attempt_at', 'email_sent_at', 'email_message_id', 'webhook_delivered_at')
   INTO had_alert_delivery;
 
   IF NOT had_alert_delivery THEN
@@ -88,7 +120,8 @@ BEGIN
       ADD COLUMN IF NOT EXISTS email_attempts integer NOT NULL DEFAULT 0,
       ADD COLUMN IF NOT EXISTS last_email_attempt_at timestamptz,
       ADD COLUMN IF NOT EXISTS email_sent_at timestamptz,
-      ADD COLUMN IF NOT EXISTS email_message_id text;
+      ADD COLUMN IF NOT EXISTS email_message_id text,
+      ADD COLUMN IF NOT EXISTS webhook_delivered_at timestamptz;
 
     -- Backfill observation timestamp and UTC observation date from the recorded scene.
     UPDATE public.alert_history h
@@ -107,7 +140,11 @@ BEGIN
     -- Backfill delivery state for rows written before this migration.
     -- email_sent_at is approximate for legacy rows: the trigger time is the only recorded timestamp.
     UPDATE public.alert_history
-    SET email_status = CASE
+    SET webhook_delivered_at = CASE
+          WHEN webhook_delivered THEN COALESCE(webhook_delivered_at, triggered_at)
+          ELSE webhook_delivered_at
+        END,
+        email_status = CASE
           WHEN email_sent THEN 'sent'
           WHEN email_error IS NOT NULL THEN 'failed'
           ELSE 'skipped'
@@ -188,14 +225,24 @@ RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = public
 AS $$
+DECLARE
+  v_observed_at timestamptz;
 BEGIN
-  IF NEW.observation_date IS NULL THEN
-    SELECT (o.observed_at AT TIME ZONE 'UTC')::date, o.observed_at
-      INTO NEW.observation_date, NEW.observed_at
+  IF NEW.observation_date IS NULL OR NEW.observed_at IS NULL THEN
+    SELECT o.observed_at
+      INTO v_observed_at
     FROM public.asset_observations o
     WHERE o.asset_id = NEW.asset_id
       AND o.scene_id = NEW.scene_id
     LIMIT 1;
+
+    -- A supplied value is kept. The observation row is used only when the insert left the field
+    -- NULL, so a missing observation row does not clear a supplied observed_at value.
+    IF FOUND AND v_observed_at IS NOT NULL THEN
+      NEW.observation_date := COALESCE(NEW.observation_date, (v_observed_at AT TIME ZONE 'UTC')::date);
+      NEW.observed_at := COALESCE(NEW.observed_at, v_observed_at);
+    END IF;
+
     IF NEW.observation_date IS NULL THEN
       NEW.observation_date := (COALESCE(NEW.triggered_at, now()) AT TIME ZONE 'UTC')::date;
     END IF;
@@ -248,3 +295,4 @@ COMMENT ON COLUMN public.alert_history.observation_date IS 'UTC calendar date (Y
 COMMENT ON COLUMN public.alert_history.observed_at IS 'UTC capture timestamp of the satellite scene used for observation-age display and email retries.';
 COMMENT ON COLUMN public.alert_history.email_status IS 'Delivery status only: pending, sent, failed or skipped. Alert detection state is the row itself.';
 COMMENT ON COLUMN public.alert_history.email_message_id IS 'Provider message ID returned by the mail server where available.';
+COMMENT ON COLUMN public.alert_history.webhook_delivered_at IS 'UTC timestamp when the webhook was delivered. NULL when no webhook was delivered.';

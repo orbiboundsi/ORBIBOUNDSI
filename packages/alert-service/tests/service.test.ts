@@ -25,6 +25,7 @@ class MemoryAlertHistory implements AlertHistoryRepository {
       triggeredAt: entry.triggeredAt,
       webhookDelivered: false,
       webhookError: null,
+      webhookDeliveredAt: null,
       emailSent: false,
       emailError: null,
       emailStatus: 'pending',
@@ -59,6 +60,7 @@ class MemoryAlertHistory implements AlertHistoryRepository {
     if (row.emailAttempts !== update.expectedAttempts) throw Object.assign(new Error('ALERT_DELIVERY_FENCED'), { code: 'ALERT_DELIVERY_FENCED' });
     if (update.webhookDelivered !== undefined) row.webhookDelivered = update.webhookDelivered;
     if (update.webhookError !== undefined) row.webhookError = update.webhookError;
+    if (update.webhookDeliveredAt !== undefined) row.webhookDeliveredAt = update.webhookDeliveredAt;
     row.emailSent = update.emailSent;
     row.emailError = update.emailError;
     row.emailMessageId = update.emailMessageId;

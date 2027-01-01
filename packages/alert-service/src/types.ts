@@ -19,6 +19,11 @@ export type EmailDeliveryStatus = 'pending' | 'sent' | 'failed' | 'skipped';
 
 export interface EmailDeliveryOutcome { emailSent: boolean; emailError: string | null; emailMessageId: string | null }
 
+export interface AlertWebhookState {
+  webhookDelivered: boolean;
+  webhookError: string | null;
+}
+
 export interface AlertSenderResult {
   webhookDelivered: boolean;
   emailSent: boolean;
@@ -48,4 +53,6 @@ export interface AlertSender {
 }
 
 export type AlertErrorCode = 'ALERT_WEBHOOK_TIMEOUT' | 'ALERT_WEBHOOK_FAILED' | 'ALERT_EMAIL_TIMEOUT' | 'ALERT_EMAIL_FAILED' | 'ALERT_CONFIG_INVALID' | 'ALERT_DUPLICATE' | 'ALERT_INVALID_OBSERVATION_DATE' | 'ALERT_DELIVERY_FENCED'
-export class AlertError extends Error { public constructor(public readonly code: AlertErrorCode, message: string, public readonly cause?: unknown) { super(message); this.name = 'AlertError'; } }
+export class AlertError extends Error {
+  public constructor(public readonly code: AlertErrorCode, message: string, public readonly cause?: unknown, public readonly webhookState?: AlertWebhookState) { super(message); this.name = 'AlertError'; }
+}

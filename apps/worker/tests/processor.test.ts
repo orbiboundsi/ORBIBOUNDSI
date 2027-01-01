@@ -251,6 +251,26 @@ test('regression: a future capture is logged as invalid future data, not as a st
   assert.ok(skipped !== undefined);
   assert.match(skipped.errorMessage ?? '', /Invalid future observation/);
   assert.doesNotMatch(skipped.errorMessage ?? '', /Stale observation/);
+  assert.doesNotMatch(skipped.errorMessage ?? '', /Invalid observation timestamp/);
+  assert.equal(harness.alerts.length, 0);
+});
+
+test('regression: an unparseable capture timestamp logs an invalid timestamp message, not a future observation', async () => {
+  const invalid = 'not-a-timestamp';
+  const harness = deps({
+    candidates: [candidate('S2A_invalid', invalid, 5)],
+    outputs: { S2A_invalid: agriScene('S2A_invalid', invalid) },
+    history: agriHistory(),
+    now: new Date('2026-12-04T02:00:00Z'),
+  });
+  const result = await processAsset(asset, harness.deps);
+  assert.equal(result.errorCode, 'STALE_OBSERVATION');
+  const skipped = harness.logs.find((entry) => entry.errorCode === 'STALE_OBSERVATION');
+  assert.ok(skipped !== undefined);
+  assert.match(skipped.errorMessage ?? '', /Invalid observation timestamp on S2A_invalid/);
+  assert.doesNotMatch(skipped.errorMessage ?? '', /Invalid future observation/);
+  assert.doesNotMatch(skipped.errorMessage ?? '', /future observation/);
+  assert.doesNotMatch(skipped.errorMessage ?? '', /Stale observation/);
   assert.equal(harness.alerts.length, 0);
 });
 

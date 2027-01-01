@@ -31,11 +31,18 @@ export class CompositeAlertSender implements AlertSender {
   }
   public async send(event: Parameters<AlertSender['send']>[0], config: AlertConfig): Promise<{ webhookDelivered: boolean; emailSent: boolean; webhookError: string | null; emailError: string | null; emailMessageId: string | null }> {
     // Send the webhook before validating SMTP settings. A missing SMTP configuration must not
-    // block or lose the webhook channel; the configuration error is raised after webhook delivery.
+    // block or lose the webhook channel; the webhook result is attached to the raised error so
+    // the caller can save the delivered webhook state before it rethrows.
     const webhookResult = await this.webhook.send(event, config);
-    const smtp = this.requireSmtp(config);
-    const emailResult: EmailDeliveryOutcome = smtp === undefined ? { emailSent: false, emailError: null, emailMessageId: null } : await smtp.sendEmail(event, config);
-    return { webhookDelivered: webhookResult.webhookDelivered, emailSent: emailResult.emailSent, webhookError: webhookResult.webhookError, emailError: emailResult.emailError, emailMessageId: emailResult.emailMessageId };
+    const webhookState = { webhookDelivered: webhookResult.webhookDelivered, webhookError: webhookResult.webhookError };
+    try {
+      const smtp = this.requireSmtp(config);
+      const emailResult: EmailDeliveryOutcome = smtp === undefined ? { emailSent: false, emailError: null, emailMessageId: null } : await smtp.sendEmail(event, config);
+      return { webhookDelivered: webhookResult.webhookDelivered, emailSent: emailResult.emailSent, webhookError: webhookResult.webhookError, emailError: emailResult.emailError, emailMessageId: emailResult.emailMessageId };
+    } catch (error: unknown) {
+      if (error instanceof AlertError) throw new AlertError(error.code, error.message, error.cause, webhookState);
+      throw new AlertError('ALERT_EMAIL_FAILED', stableErrorMessage(error), error, webhookState);
+    }
   }
   public async sendEmail(event: Parameters<AlertSender['send']>[0], config: AlertConfig): Promise<EmailDeliveryOutcome> {
     const smtp = this.requireSmtp(config);

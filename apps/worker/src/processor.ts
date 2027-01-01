@@ -164,8 +164,13 @@ export async function processAsset(asset: ClaimedAsset, dependencies: WorkerDepe
           }
         }
       } else {
+        const observedAtValue = cog.scene.observedAt ?? cog.scene.datetime;
+        const observedMs = new Date(observedAtValue).getTime();
+        const isFutureTimestamp = !Number.isNaN(observedMs) && observedMs > evaluatedAt.getTime() + FUTURE_OBSERVATION_TOLERANCE_MINUTES * 60_000;
+        const futureMessage = `Invalid future observation on ${captureDate}: the capture timestamp is more than ${FUTURE_OBSERVATION_TOLERANCE_MINUTES} minutes ahead of the evaluation clock. No alert was generated.`;
+        const invalidTimestampMessage = `Invalid observation timestamp on ${selected.scene.sceneId}: the capture timestamp cannot be parsed. No alert was generated.`;
         const staleMessage = ageHours === null
-          ? `Invalid future observation on ${captureDate}: the capture timestamp is more than ${FUTURE_OBSERVATION_TOLERANCE_MINUTES} minutes ahead of the evaluation clock. No alert was generated.`
+          ? isFutureTimestamp ? futureMessage : invalidTimestampMessage
           : `Stale observation on ${captureDate}: data age ${ageHours.toFixed(1)} hours exceeds the ${thresholds.maxObservationAgeHours}-hour limit. No alert was generated.`;
         await dependencies.writeLog({
           assetId: asset.id,

@@ -85,6 +85,25 @@ test('F-06: updateDelivery is fenced on the claim attempt number and does not ov
   assert.equal(values !== undefined && 'last_email_attempt_at' in values, false, 'database claim time is not overwritten by the worker clock');
 });
 
+test('updateDelivery saves the webhook delivery timestamp with the webhook state', async () => {
+  let values: Record<string, unknown> | undefined;
+  const query = {
+    update: (input: Record<string, unknown>) => { values = input; return query; },
+    eq: () => query,
+    select: async () => ({ data: [{ id: 'alert-1' }], error: null }),
+  };
+  const client = { from: (table: string) => { assert.equal(table, 'alert_history'); return query; } } as unknown as Parameters<typeof createAlertHistoryRepository>[0];
+  const repository = createAlertHistoryRepository(client);
+  await repository.updateDelivery('alert-1', {
+    webhookDelivered: true, webhookError: null, webhookDeliveredAt: '2026-12-04T00:00:00Z',
+    emailSent: false, emailError: null, emailMessageId: null, emailStatus: 'pending',
+    attemptedAt: '2026-12-04T00:00:00Z', emailSentAt: null, expectedAttempts: 1,
+  });
+  assert.equal(values?.webhook_delivered, true);
+  assert.equal(values?.webhook_delivered_at, '2026-12-04T00:00:00Z');
+  assert.equal(values?.email_status, 'pending');
+});
+
 test('next run time uses the short retry delay when given and the full refresh interval otherwise', () => {
   const now = new Date('2026-12-29T00:00:00Z');
   assert.equal(nextRunAt(now, 5, 24, 0).toISOString(), '2026-12-30T00:00:00.000Z');

@@ -1,7 +1,7 @@
 import { observationAgeHours, observationDateUtc } from '@orbibound-ai/anomaly-engine';
 import type { AnomalyResult } from '@orbibound-ai/anomaly-engine';
 import { AlertError } from './types.js';
-import type { AlertAsset, AlertConfig, AlertDeliveryResult, AlertEvent, AlertSender, EmailDeliveryStatus } from './types.js';
+import type { AlertAsset, AlertConfig, AlertDeliveryResult, AlertEvent, AlertSender, AlertSenderResult, EmailDeliveryStatus } from './types.js';
 
 /** Proposed default email retry window. Configurable through ALERT_EMAIL_RETRY_WINDOW_HOURS. */
 export const DEFAULT_ALERT_EMAIL_RETRY_WINDOW_HOURS = 48;
@@ -34,6 +34,7 @@ export interface AlertHistoryRow {
   triggeredAt: string;
   webhookDelivered: boolean;
   webhookError: string | null;
+  webhookDeliveredAt: string | null;
   emailSent: boolean;
   emailError: string | null;
   emailStatus: EmailDeliveryStatus;
@@ -46,6 +47,7 @@ export interface AlertHistoryRow {
 export interface AlertDeliveryUpdate {
   webhookDelivered?: boolean;
   webhookError?: string | null;
+  webhookDeliveredAt?: string | null;
   emailSent: boolean;
   emailError: string | null;
   emailMessageId: string | null;
@@ -144,11 +146,34 @@ export async function sendAlert(asset: AlertAsset, result: AnomalyResult, sceneI
     observationAgeHours: ageHours,
     triggeredAt: now.toISOString(),
   };
-  const delivery = await sender.send(event, config);
+  let delivery: AlertSenderResult;
+  try {
+    delivery = await sender.send(event, config);
+  } catch (error: unknown) {
+    // A webhook can be delivered before the email channel throws (for example missing SMTP
+    // settings). Persist that real webhook state, then rethrow the delivery error.
+    if (error instanceof AlertError && error.webhookState !== undefined) {
+      const webhookState = error.webhookState;
+      await history.updateDelivery(created.id, {
+        webhookDelivered: webhookState.webhookDelivered,
+        webhookError: webhookState.webhookError,
+        webhookDeliveredAt: webhookState.webhookDelivered ? now.toISOString() : null,
+        emailSent: false,
+        emailError: null,
+        emailMessageId: null,
+        emailStatus: 'pending',
+        attemptedAt: now.toISOString(),
+        emailSentAt: null,
+        expectedAttempts: claimed.emailAttempts,
+      });
+    }
+    throw error;
+  }
   const emailStatus: EmailDeliveryStatus = delivery.emailSent ? 'sent' : config.emailEnabled ? 'failed' : 'skipped';
   await history.updateDelivery(created.id, {
     webhookDelivered: delivery.webhookDelivered,
     webhookError: delivery.webhookError,
+    webhookDeliveredAt: delivery.webhookDelivered ? now.toISOString() : null,
     emailSent: delivery.emailSent,
     emailError: delivery.emailError,
     emailMessageId: delivery.emailMessageId,
