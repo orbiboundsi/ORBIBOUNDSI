@@ -4,7 +4,7 @@ import { dataFreshnessLabel, formatObservationCapture, observationAgeLabel, reso
 /** Mirrors MINIMUM_BASELINE_OBSERVATIONS in @orbibound-ai/anomaly-engine. */
 export const MINIMUM_BASELINE_OBSERVATIONS = 3;
 /** Mirrors DEFAULT_BASELINE_WINDOW_DAYS in @orbibound-ai/anomaly-engine. */
-export const BASELINE_WINDOW_DAYS = 90;
+export const DEFAULT_BASELINE_WINDOW_DAYS = 90;
 /** Mirrors DEFAULT_MAX_CLOUD_COVER in @orbibound-ai/anomaly-engine. */
 export const MAX_CLOUD_COVER = 20;
 
@@ -56,6 +56,8 @@ export interface FarmEvidence {
   riskScore: number | null;
   threshold: number;
   alert: FarmEvidenceAlert | null;
+  alertIsOlderThanCurrent: boolean;
+  currentObservedAt: string | null;
   timeline: EvidenceObservation[];
   freshness: DataFreshness;
   freshnessLabel: string;
@@ -77,6 +79,11 @@ function round(value: number, places: number): number {
 function timestampMs(value: string): number {
   const ms = new Date(value).getTime();
   return Number.isNaN(ms) ? 0 : ms;
+}
+
+function validTimestampMs(value: string): number | null {
+  const ms = new Date(value).getTime();
+  return Number.isNaN(ms) ? null : ms;
 }
 
 function isUsableRow(row: AssetObservation): boolean {
@@ -102,6 +109,26 @@ function utcDate(value: string): string | null {
   const ms = new Date(value).getTime();
   if (Number.isNaN(ms)) return null;
   return new Date(ms).toISOString().slice(0, 10);
+}
+
+function sortTimelineDesc(observations: AssetObservation[]): AssetObservation[] {
+  return [...observations].sort((a, b) => {
+    const byCapture = timestampMs(b.scene_datetime) - timestampMs(a.scene_datetime);
+    if (byCapture !== 0) return byCapture;
+    const byProcessed = timestampMs(b.created_at) - timestampMs(a.created_at);
+    if (byProcessed !== 0) return byProcessed;
+    return a.scene_id.localeCompare(b.scene_id);
+  });
+}
+
+function sortUsableByObservedDesc(observations: AssetObservation[]): AssetObservation[] {
+  return [...observations].sort((a, b) => {
+    const byObserved = (validTimestampMs(b.observed_at) ?? 0) - (validTimestampMs(a.observed_at) ?? 0);
+    if (byObserved !== 0) return byObserved;
+    const byCapture = timestampMs(b.scene_datetime) - timestampMs(a.scene_datetime);
+    if (byCapture !== 0) return byCapture;
+    return a.scene_id.localeCompare(b.scene_id);
+  });
 }
 
 function buildIndexEvidence(label: 'NDVI' | 'NDRE', baseline: number | null, current: number | null): IndexEvidence {
@@ -152,47 +179,46 @@ function latestAlert(alerts: AlertHistory[]): FarmEvidenceAlert | null {
 export interface BuildFarmEvidenceInput {
   asset: MonitoredAsset;
   observations: AssetObservation[];
+  /** Newest 100 usable observations, matching the worker history query. Falls back to observations when omitted. */
+  usableObservations?: AssetObservation[];
   alerts: AlertHistory[];
   now: Date;
   maxObservationAgeHours: number;
+  baselineWindowDays?: number;
 }
 
 export function buildFarmEvidence(input: BuildFarmEvidenceInput): FarmEvidence {
   const { asset, observations, alerts, now, maxObservationAgeHours } = input;
+  const baselineWindowDays = input.baselineWindowDays ?? DEFAULT_BASELINE_WINDOW_DAYS;
   // data_freshness and last_usable_observed_at come from migration 20261229120000. The generated
   // database types stay unchanged until codegen runs against a migrated database, so this narrow
   // cast carries the two new columns.
   const extended = asset as unknown as MonitoredAsset & { data_freshness?: string | null; last_usable_observed_at?: string | null };
 
-  const sorted = [...observations].sort((a, b) => {
-    const byCapture = timestampMs(b.scene_datetime) - timestampMs(a.scene_datetime);
-    if (byCapture !== 0) return byCapture;
-    const byProcessed = timestampMs(b.created_at) - timestampMs(a.created_at);
-    if (byProcessed !== 0) return byProcessed;
-    return a.scene_id.localeCompare(b.scene_id);
-  });
-
-  const usable = sorted.filter(isUsableRow);
+  const timelineRows = sortTimelineDesc(observations);
+  const usableSource = input.usableObservations ?? observations;
+  const usable = sortUsableByObservedDesc(usableSource.filter(isUsableRow));
   const current = usable[0];
-  const referenceMs = current === undefined ? now.getTime() : timestampMs(current.scene_datetime) || now.getTime();
-  const windowStartMs = referenceMs - BASELINE_WINDOW_DAYS * 86_400_000;
+  const currentObservedMs = current === undefined ? null : validTimestampMs(current.observed_at);
+  const referenceMs = currentObservedMs ?? now.getTime();
+  const windowStartMs = referenceMs - baselineWindowDays * 86_400_000;
 
-  // Match the engine baseline: one usable observation per UTC capture date, inside the baseline window.
+  // Match the engine baseline: one usable observation per UTC observation date, inside the baseline window.
   const baselineByDate = new Map<string, AssetObservation>();
   for (const row of usable) {
     if (current !== undefined && row.scene_id === current.scene_id) continue;
-    const capturedMs = timestampMs(row.scene_datetime);
-    if (Number.isNaN(new Date(row.scene_datetime).getTime())) continue;
-    if (capturedMs < windowStartMs || capturedMs > referenceMs) continue;
-    const date = utcDate(row.scene_datetime);
+    const observedMs = validTimestampMs(row.observed_at);
+    if (observedMs === null) continue;
+    if (observedMs < windowStartMs || observedMs > referenceMs) continue;
+    const date = utcDate(row.observed_at);
     if (date === null) continue;
     const existing = baselineByDate.get(date);
     if (existing === undefined) {
       baselineByDate.set(date, row);
       continue;
     }
-    const existingMs = timestampMs(existing.scene_datetime);
-    if (capturedMs > existingMs || (capturedMs === existingMs && row.scene_id < existing.scene_id)) baselineByDate.set(date, row);
+    const existingMs = validTimestampMs(existing.observed_at) ?? 0;
+    if (observedMs > existingMs || (observedMs === existingMs && row.scene_id < existing.scene_id)) baselineByDate.set(date, row);
   }
   const baselineRows = [...baselineByDate.values()];
 
@@ -219,6 +245,13 @@ export function buildFarmEvidence(input: BuildFarmEvidenceInput): FarmEvidence {
   const freshness = resolveDisplayFreshness(extended.data_freshness, lastUsableObservedAt, now, maxObservationAgeHours);
   const freshnessLabel = dataFreshnessLabel(freshness);
   const lastUsableCaptureLabel = formatObservationCapture(lastUsableObservedAt);
+  const alert = latestAlert(alerts);
+  const currentObservedAt = current === undefined ? null : current.observed_at;
+  const alertTriggeredMs = alert === null ? null : validTimestampMs(alert.triggeredAt);
+  const alertIsOlderThanCurrent = alert !== null && (
+    (currentObservedMs !== null && alertTriggeredMs !== null && alertTriggeredMs < currentObservedMs)
+    || (current !== undefined && alert.sceneId !== current.scene_id)
+  );
 
   let stateTitle: string;
   let stateMessage: string;
@@ -240,12 +273,18 @@ export function buildFarmEvidence(input: BuildFarmEvidenceInput): FarmEvidence {
     } else {
       stateMessage = 'Insufficient data. The latest observation does not have usable NDVI and NDRE values. A risk score is not shown.';
     }
+  } else if (freshness === 'stale') {
+    stateTitle = 'Stale observation data';
+    stateMessage = `The newest usable observation is stale. It is older than the ${maxObservationAgeHours}-hour maximum observation age. The values and risk score shown are the last known evidence, not fresh data.`;
+  } else if (freshness === 'unavailable') {
+    stateTitle = 'Observation freshness unavailable';
+    stateMessage = 'Freshness cannot be confirmed for the newest usable observation. The values and risk score shown are the last known evidence.';
   } else {
     stateTitle = 'Evidence ready';
     stateMessage = `Evidence is ready. ${observationCount} valid observation${observationCount === 1 ? '' : 's'} recorded, including ${baselineObservationCount} clean baseline observations.`;
   }
 
-  const timeline: EvidenceObservation[] = sorted.map((row) => ({
+  const timeline: EvidenceObservation[] = timelineRows.map((row) => ({
     id: row.id,
     sceneId: row.scene_id,
     capturedAt: row.scene_datetime,
@@ -271,7 +310,9 @@ export function buildFarmEvidence(input: BuildFarmEvidenceInput): FarmEvidence {
     ndre: buildIndexEvidence('NDRE', baselineNdre, currentNdre),
     riskScore,
     threshold: Number(asset.alert_threshold),
-    alert: latestAlert(alerts),
+    alert,
+    alertIsOlderThanCurrent,
+    currentObservedAt,
     timeline,
     freshness,
     freshnessLabel,
