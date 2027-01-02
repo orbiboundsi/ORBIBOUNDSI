@@ -70,10 +70,7 @@ export async function loadRecordedSceneIds(client: Client, assetId: string): Pro
 }
 
 export async function updateAsset(client: Client, assetId: string, patch: AssetUpdatePatch): Promise<void> {
-  // data_freshness and last_usable_observed_at come from migration 20261229120000. The generated
-  // database types stay unchanged until codegen runs against a migrated database, so this narrow
-  // cast carries the two new columns.
-  const values: Record<string, unknown> = {
+  const values: Database['public']['Tables']['monitored_assets']['Update'] = {
     processing_status: patch.status,
     last_processed_at: patch.status === 'failed' ? null : new Date().toISOString(),
     last_error_at: patch.status === 'failed' ? new Date().toISOString() : null,
@@ -85,7 +82,7 @@ export async function updateAsset(client: Client, assetId: string, patch: AssetU
   if (patch.sceneId !== undefined) values.last_scene_id = patch.sceneId;
   if (patch.dataFreshness !== undefined) values.data_freshness = patch.dataFreshness;
   if (patch.lastUsableObservedAt !== undefined) values.last_usable_observed_at = patch.lastUsableObservedAt;
-  const { error } = await client.from('monitored_assets').update(values as unknown as Database['public']['Tables']['monitored_assets']['Update']).eq('id', assetId);
+  const { error } = await client.from('monitored_assets').update(values).eq('id', assetId);
   if (error) throw error;
 }
 
@@ -139,12 +136,9 @@ function mapAlertRow(row: AlertHistoryDbRow): AlertHistoryRow {
  * unique index. Email delivery state lives on the same row and is claimed with a leased RPC.
  */
 export function createAlertHistoryRepository(client: Client): AlertHistoryRepository {
-  // Alert delivery columns come from migration 20261229120000. The generated database types stay
-  // unchanged until codegen runs against a migrated database, so alert_history uses an untyped client.
-  const alerts = client as unknown as SupabaseClient;
   return {
     createPending: async (entry: AlertDetectionInput): Promise<AlertHistoryRow | null> => {
-      const values: Record<string, unknown> = {
+      const values: Database['public']['Tables']['alert_history']['Insert'] = {
         asset_id: entry.assetId,
         scene_id: entry.sceneId,
         observation_date: entry.observationDate,
@@ -164,31 +158,31 @@ export function createAlertHistoryRepository(client: Client): AlertHistoryReposi
         email_sent_at: null,
         email_message_id: null,
       };
-      const { data, error } = await alerts.from('alert_history').insert(values).select('*').maybeSingle();
+      const { data, error } = await client.from('alert_history').insert(values).select('*').maybeSingle();
       if (error) {
         // 23505 = unique_violation on (asset_id, observation_date) or dedupe_key: another worker or scene won the claim.
         if (error.code === '23505') return null;
         throw error;
       }
-      return data === null ? null : mapAlertRow(data as AlertHistoryDbRow);
+      return data === null ? null : mapAlertRow(data);
     },
     findByDate: async (assetId: string, observationDate: string): Promise<AlertHistoryRow | null> => {
-      const { data, error } = await alerts.from('alert_history').select('*').eq('asset_id', assetId).eq('observation_date', observationDate).limit(1).maybeSingle();
+      const { data, error } = await client.from('alert_history').select('*').eq('asset_id', assetId).eq('observation_date', observationDate).limit(1).maybeSingle();
       if (error) throw error;
-      return data === null ? null : mapAlertRow(data as AlertHistoryDbRow);
+      return data === null ? null : mapAlertRow(data);
     },
     claimEmailAttempt: async (id: string, leaseMinutes: number): Promise<AlertHistoryRow | null> => {
-      const rpc = client as unknown as RpcClient;
-      const { data, error } = await rpc.rpc('claim_alert_email_attempt', { p_alert_id: id, p_lease: `${leaseMinutes} minutes` });
+      const { data, error } = await client.rpc('claim_alert_email_attempt', { p_alert_id: id, p_lease: `${leaseMinutes} minutes` });
       if (error) throw error;
       const rows = Array.isArray(data) ? data : [];
-      return rows.length === 0 ? null : mapAlertRow(rows[0] as AlertHistoryDbRow);
+      const first = rows[0];
+      return first === undefined ? null : mapAlertRow(first);
     },
     updateDelivery: async (id: string, update: AlertDeliveryUpdate): Promise<void> => {
       // last_email_attempt_at is written by claim_alert_email_attempt with database time. This update
       // is fenced on the attempt number returned by that claim, so a worker whose lease expired
       // cannot overwrite a newer delivery result.
-      const values: Record<string, unknown> = {
+      const values: Database['public']['Tables']['alert_history']['Update'] = {
         email_sent: update.emailSent,
         email_error: update.emailError,
         email_message_id: update.emailMessageId,
@@ -198,24 +192,24 @@ export function createAlertHistoryRepository(client: Client): AlertHistoryReposi
       if (update.webhookDelivered !== undefined) values.webhook_delivered = update.webhookDelivered;
       if (update.webhookError !== undefined) values.webhook_error = update.webhookError;
       if (update.webhookDeliveredAt !== undefined) values.webhook_delivered_at = update.webhookDeliveredAt;
-      const { data, error } = await alerts.from('alert_history').update(values).eq('id', id).eq('email_attempts', update.expectedAttempts).select('id');
+      const { data, error } = await client.from('alert_history').update(values).eq('id', id).eq('email_attempts', update.expectedAttempts).select('id');
       if (error) throw error;
       if (!Array.isArray(data) || data.length === 0) throw Object.assign(new Error('ALERT_DELIVERY_FENCED: the email attempt lease was lost before the result was saved'), { code: 'ALERT_DELIVERY_FENCED' });
     },
     listPendingEmail: async (assetId: string, since: Date): Promise<AlertHistoryRow[]> => {
-      const { data, error } = await alerts.from('alert_history').select('*').eq('asset_id', assetId).eq('email_sent', false).in('email_status', ['pending', 'failed']).gte('triggered_at', since.toISOString()).order('triggered_at', { ascending: true });
+      const { data, error } = await client.from('alert_history').select('*').eq('asset_id', assetId).eq('email_sent', false).in('email_status', ['pending', 'failed']).gte('triggered_at', since.toISOString()).order('triggered_at', { ascending: true });
       if (error) throw error;
-      return (data as AlertHistoryDbRow[]).map(mapAlertRow);
+      return (data ?? []).map(mapAlertRow);
     },
     listPendingEmailAll: async (since: Date): Promise<PendingAlertEmail[]> => {
-      const { data, error } = await alerts.from('alert_history').select('*').eq('email_sent', false).in('email_status', ['pending', 'failed']).gte('triggered_at', since.toISOString()).order('triggered_at', { ascending: true });
+      const { data, error } = await client.from('alert_history').select('*').eq('email_sent', false).in('email_status', ['pending', 'failed']).gte('triggered_at', since.toISOString()).order('triggered_at', { ascending: true });
       if (error) throw error;
-      const rows = (data as AlertHistoryDbRow[]).map(mapAlertRow);
+      const rows = (data ?? []).map(mapAlertRow);
       if (rows.length === 0) return [];
       const assetIds = [...new Set(rows.map((row) => row.assetId))];
       const { data: assetData, error: assetError } = await client.from('monitored_assets').select('id,asset_name,alert_threshold').in('id', assetIds);
       if (assetError) throw assetError;
-      const assets = new Map<string, AlertAsset>((assetData as Array<{ id: string; asset_name: string; alert_threshold: number }>).map((asset) => [asset.id, { id: asset.id, assetName: asset.asset_name, threshold: Number(asset.alert_threshold) }]));
+      const assets = new Map<string, AlertAsset>((assetData ?? []).map((asset) => [asset.id, { id: asset.id, assetName: asset.asset_name, threshold: Number(asset.alert_threshold) }]));
       return rows.flatMap((row) => {
         const asset = assets.get(row.assetId);
         return asset === undefined ? [] : [{ asset, row }];

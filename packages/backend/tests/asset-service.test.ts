@@ -4,7 +4,7 @@ import { AssetService, BackendError, type AssetRepository, type CreateAssetInput
 import type { MonitoredAsset } from '@orbibound-ai/database';
 
 const polygon = { type: 'Polygon' as const, coordinates: [[[10, 20], [11, 20], [11, 21], [10, 20]]] };
-const asset = (id: string): MonitoredAsset => ({ id, user_id: 'user-a', asset_name: 'Port', geo_boundary: polygon, risk_score: 0, processing_status: 'pending', refresh_frequency_days: 5, alert_threshold: 75, last_processed_at: null, last_scene_id: null, last_error_at: null, last_error_message: null, created_at: '', updated_at: '' });
+const asset = (id: string): MonitoredAsset => ({ id, user_id: 'user-a', asset_name: 'Port', geo_boundary: polygon, risk_score: 0, processing_status: 'pending', refresh_frequency_days: 5, alert_threshold: 75, last_processed_at: null, last_scene_id: null, last_usable_observed_at: null, data_freshness: 'unavailable', last_error_at: null, last_error_message: null, created_at: '', updated_at: '' });
 const input: CreateAssetInput = { assetName: 'Port', geoBoundary: polygon };
 
 class Repository implements AssetRepository {
