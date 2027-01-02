@@ -219,3 +219,36 @@ test('ready without a confirmed alert shows a clear no-alert explanation', () =>
   const markup = renderToStaticMarkup(createElement(FarmEvidenceView, { evidence }));
   assert.match(markup, /No alert has been raised for this field yet/);
 });
+
+test('stale and unavailable data use matching wording and never say Evidence ready or Current', () => {
+  const stale = build({ now: new Date('2026-12-20T02:00:00Z') });
+
+  assert.equal(stale.state, 'ready');
+  assert.equal(stale.freshness, 'stale');
+  assert.equal(stale.stateTitle, 'Stale observation data');
+  assert.match(stale.stateMessage, /stale/);
+  assert.doesNotMatch(stale.stateMessage, /Evidence ready|Current/);
+  assert.equal(stale.riskScore, 78.4);
+
+  const staleMarkup = renderToStaticMarkup(createElement(FarmEvidenceView, { evidence: stale }));
+  assert.match(staleMarkup, /Stale observation data/);
+  assert.match(staleMarkup, /Stale data/);
+  assert.match(staleMarkup, /Latest \(stale\)/);
+  assert.doesNotMatch(staleMarkup, /Evidence ready/);
+  assert.doesNotMatch(staleMarkup, />Current</);
+  assert.doesNotMatch(staleMarkup, /Current Sentinel/);
+
+  const unavailable = build({ now: new Date('2026-12-03T23:00:00Z') });
+  assert.equal(unavailable.state, 'ready');
+  assert.equal(unavailable.freshness, 'unavailable');
+  assert.equal(unavailable.stateTitle, 'Observation freshness unavailable');
+  assert.doesNotMatch(unavailable.stateMessage, /Evidence ready|Current/);
+
+  const unavailableMarkup = renderToStaticMarkup(createElement(FarmEvidenceView, { evidence: unavailable }));
+  assert.match(unavailableMarkup, /Observation freshness unavailable/);
+  assert.match(unavailableMarkup, /Data unavailable/);
+  assert.match(unavailableMarkup, /Latest \(freshness unavailable\)/);
+  assert.doesNotMatch(unavailableMarkup, /Evidence ready/);
+  assert.doesNotMatch(unavailableMarkup, />Current</);
+  assert.doesNotMatch(unavailableMarkup, /Current Sentinel/);
+});
