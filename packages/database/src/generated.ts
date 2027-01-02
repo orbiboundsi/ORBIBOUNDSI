@@ -10,7 +10,7 @@ export type Database = {
   // Allows to automatically instantiate createClient with right options
   // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
   __InternalSupabase: {
-    PostgrestVersion: "14.18"
+    PostgrestVersion: "17.1"
   }
   public: {
     Tables: {
@@ -18,43 +18,68 @@ export type Database = {
         Row: {
           asset_id: string
           dedupe_key: string
+          email_attempts: number
           email_error: string | null
+          email_message_id: string | null
           email_sent: boolean
+          email_sent_at: string | null
+          email_status: string
           explanation: string
           id: string
+          last_email_attempt_at: string | null
+          observation_date: string | null
+          observed_at: string | null
           risk_score: number
           scene_id: string
           threshold: number
           triggered_at: string
           webhook_delivered: boolean
+          webhook_delivered_at: string | null
           webhook_error: string | null
         }
+        ComputedFields: never
         Insert: {
           asset_id: string
           dedupe_key: string
+          email_attempts?: number
           email_error?: string | null
+          email_message_id?: string | null
           email_sent?: boolean
+          email_sent_at?: string | null
+          email_status?: string
           explanation: string
           id?: string
+          last_email_attempt_at?: string | null
+          observation_date?: string | null
+          observed_at?: string | null
           risk_score: number
           scene_id: string
           threshold: number
           triggered_at?: string
           webhook_delivered?: boolean
+          webhook_delivered_at?: string | null
           webhook_error?: string | null
         }
         Update: {
           asset_id?: string
           dedupe_key?: string
+          email_attempts?: number
           email_error?: string | null
+          email_message_id?: string | null
           email_sent?: boolean
+          email_sent_at?: string | null
+          email_status?: string
           explanation?: string
           id?: string
+          last_email_attempt_at?: string | null
+          observation_date?: string | null
+          observed_at?: string | null
           risk_score?: number
           scene_id?: string
           threshold?: number
           triggered_at?: string
           webhook_delivered?: boolean
+          webhook_delivered_at?: string | null
           webhook_error?: string | null
         }
         Relationships: [
@@ -81,6 +106,7 @@ export type Database = {
           scene_datetime: string
           scene_id: string
         }
+        ComputedFields: never
         Insert: {
           asset_id: string
           cloud_cover: number
@@ -127,6 +153,7 @@ export type Database = {
           webhook_enabled: boolean
           webhook_url_ciphertext: string | null
         }
+        ComputedFields: never
         Insert: {
           asset_id: string
           created_at?: string
@@ -167,6 +194,7 @@ export type Database = {
           run_count: number
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           asset_id: string
           created_at?: string
@@ -204,28 +232,33 @@ export type Database = {
           alert_threshold: number
           asset_name: string
           created_at: string
+          data_freshness: string
           geo_boundary: unknown
           id: string
           last_error_at: string | null
           last_error_message: string | null
           last_processed_at: string | null
           last_scene_id: string | null
+          last_usable_observed_at: string | null
           processing_status: string
           refresh_frequency_days: number
           risk_score: number
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           alert_threshold?: number
           asset_name: string
           created_at?: string
+          data_freshness?: string
           geo_boundary: unknown
           id?: string
           last_error_at?: string | null
           last_error_message?: string | null
           last_processed_at?: string | null
           last_scene_id?: string | null
+          last_usable_observed_at?: string | null
           processing_status?: string
           refresh_frequency_days?: number
           risk_score?: number
@@ -236,12 +269,14 @@ export type Database = {
           alert_threshold?: number
           asset_name?: string
           created_at?: string
+          data_freshness?: string
           geo_boundary?: unknown
           id?: string
           last_error_at?: string | null
           last_error_message?: string | null
           last_processed_at?: string | null
           last_scene_id?: string | null
+          last_usable_observed_at?: string | null
           processing_status?: string
           refresh_frequency_days?: number
           risk_score?: number
@@ -267,6 +302,7 @@ export type Database = {
           status: string
           z_score: number | null
         }
+        ComputedFields: never
         Insert: {
           asset_id: string
           baseline_value?: number | null
@@ -317,6 +353,7 @@ export type Database = {
           srid: number
           srtext: string | null
         }
+        ComputedFields: never
         Insert: {
           auth_name?: string | null
           auth_srid?: number | null
@@ -345,6 +382,7 @@ export type Database = {
           srid: number | null
           type: string | null
         }
+        ComputedFields: never
         Relationships: []
       }
       geometry_columns: {
@@ -375,6 +413,7 @@ export type Database = {
           srid?: number | null
           type?: string | null
         }
+        ComputedFields: never
         Relationships: []
       }
     }
@@ -387,8 +426,14 @@ export type Database = {
         Args: { col: string; tbl: unknown }
         Returns: unknown
       }
-      _postgis_pgsql_version: { Args: never; Returns: string }
-      _postgis_scripts_pgsql_version: { Args: never; Returns: string }
+      _postgis_pgsql_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      _postgis_scripts_pgsql_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
       _postgis_selectivity: {
         Args: { att_name: string; geom: unknown; mode?: string; tbl: unknown }
         Returns: number
@@ -506,7 +551,53 @@ export type Database = {
             }
             Returns: string
           }
-      disablelongtransactions: { Args: never; Returns: string }
+      claim_alert_email_attempt: {
+        Args: { p_alert_id: string; p_lease?: string }
+        Returns: {
+          asset_id: string
+          dedupe_key: string
+          email_attempts: number
+          email_error: string | null
+          email_message_id: string | null
+          email_sent: boolean
+          email_sent_at: string | null
+          email_status: string
+          explanation: string
+          id: string
+          last_email_attempt_at: string | null
+          observation_date: string | null
+          observed_at: string | null
+          risk_score: number
+          scene_id: string
+          threshold: number
+          triggered_at: string
+          webhook_delivered: boolean
+          webhook_delivered_at: string | null
+          webhook_error: string | null
+        }[]
+        SetofOptions: {
+          from: "*"
+          to: "alert_history"
+          isOneToOne: false
+          isSetofReturn: true
+        }
+      }
+      claim_due_asset_schedules: {
+        Args: { p_limit?: number; p_stale_after?: string; p_worker_id: string }
+        Returns: {
+          alert_threshold: number
+          asset_id: string
+          asset_name: string
+          geo_boundary: unknown
+          locked_by: string
+          refresh_frequency_days: number
+          user_id: string
+        }[]
+      }
+      disablelongtransactions: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
       dropgeometrycolumn:
         | {
             Args: {
@@ -537,7 +628,10 @@ export type Database = {
           }
         | { Args: { schema_name: string; table_name: string }; Returns: string }
         | { Args: { table_name: string }; Returns: string }
-      enablelongtransactions: { Args: never; Returns: string }
+      enablelongtransactions: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
       equals: { Args: { geom1: unknown; geom2: unknown }; Returns: boolean }
       geometry: { Args: { "": string }; Returns: unknown }
       geometry_above: {
@@ -637,8 +731,14 @@ export type Database = {
         Returns: boolean
       }
       geomfromewkt: { Args: { "": string }; Returns: unknown }
-      gettransactionid: { Args: never; Returns: unknown }
-      longtransactionsenabled: { Args: never; Returns: boolean }
+      gettransactionid: {
+        Args: Record<PropertyKey, never>
+        Returns: unknown
+      }
+      longtransactionsenabled: {
+        Args: Record<PropertyKey, never>
+        Returns: boolean
+      }
       populate_geometry_columns:
         | { Args: { tbl_oid: unknown; use_typmod?: boolean }; Returns: number }
         | { Args: { use_typmod?: boolean }; Returns: string }
@@ -654,21 +754,66 @@ export type Database = {
         Args: { geomcolumn: string; geomschema: string; geomtable: string }
         Returns: string
       }
-      postgis_extensions_upgrade: { Args: never; Returns: string }
-      postgis_full_version: { Args: never; Returns: string }
-      postgis_geos_version: { Args: never; Returns: string }
-      postgis_lib_build_date: { Args: never; Returns: string }
-      postgis_lib_revision: { Args: never; Returns: string }
-      postgis_lib_version: { Args: never; Returns: string }
-      postgis_libjson_version: { Args: never; Returns: string }
-      postgis_liblwgeom_version: { Args: never; Returns: string }
-      postgis_libprotobuf_version: { Args: never; Returns: string }
-      postgis_libxml_version: { Args: never; Returns: string }
-      postgis_proj_version: { Args: never; Returns: string }
-      postgis_scripts_build_date: { Args: never; Returns: string }
-      postgis_scripts_installed: { Args: never; Returns: string }
-      postgis_scripts_released: { Args: never; Returns: string }
-      postgis_svn_version: { Args: never; Returns: string }
+      postgis_extensions_upgrade: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_full_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_geos_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_lib_build_date: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_lib_revision: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_lib_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_libjson_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_liblwgeom_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_libprotobuf_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_libxml_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_proj_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_scripts_build_date: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_scripts_installed: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_scripts_released: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_svn_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
       postgis_type_name: {
         Args: {
           coord_dimension: number
@@ -677,8 +822,18 @@ export type Database = {
         }
         Returns: string
       }
-      postgis_version: { Args: never; Returns: string }
-      postgis_wagyu_version: { Args: never; Returns: string }
+      postgis_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      postgis_wagyu_version: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
+      set_alert_history_observation_fields: {
+        Args: Record<PropertyKey, never>
+        Returns: unknown
+      }
       st_3dclosestpoint: {
         Args: { geom1: unknown; geom2: unknown }
         Returns: unknown
