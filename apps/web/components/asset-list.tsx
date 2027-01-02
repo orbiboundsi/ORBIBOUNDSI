@@ -2,10 +2,12 @@
 
 import { useEffect, useState } from 'react';
 import type { AssetResponse, ApiErrorResponse } from '../lib/api';
+import { dataFreshnessLabel, DEFAULT_MAX_OBSERVATION_AGE_HOURS, formatObservationCapture, resolveDisplayFreshness } from '../lib/freshness';
 import { riskClass, riskLabel } from '../lib/risk';
 
 interface AssetListResponse {
   data: AssetResponse[];
+  maxObservationAgeHours?: number;
   requestId: string;
 }
 
@@ -18,6 +20,13 @@ export function AssetList(): React.ReactElement {
   const [assets, setAssets] = useState<AssetResponse[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState(() => new Date());
+  const [maxObservationAgeHours, setMaxObservationAgeHours] = useState(DEFAULT_MAX_OBSERVATION_AGE_HOURS);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(new Date()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -27,6 +36,7 @@ export function AssetList(): React.ReactElement {
         if (!response.ok) throw new Error('error' in body ? body.error.message : 'Unable to load assets');
         if (!active) return;
         setAssets((body as AssetListResponse).data);
+        setMaxObservationAgeHours((body as AssetListResponse).maxObservationAgeHours ?? DEFAULT_MAX_OBSERVATION_AGE_HOURS);
       })
       .catch((reason: unknown) => {
         if (active) setError(reason instanceof Error ? reason.message : 'Unable to load assets');
@@ -82,6 +92,7 @@ export function AssetList(): React.ReactElement {
             <tr>
               <th scope="col">Asset</th>
               <th scope="col">Risk score</th>
+              <th scope="col">Observation data</th>
               <th scope="col">Status</th>
               <th scope="col">Last processed</th>
               <th scope="col">Next refresh</th>
@@ -103,6 +114,10 @@ export function AssetList(): React.ReactElement {
                     <span>{asset.riskScore.toFixed(1)}</span>
                     <span className="sr-only">risk score out of 100</span>
                   </span>
+                </td>
+                <td>
+                  <span className={`status-badge freshness-${resolveDisplayFreshness(asset.dataFreshness, asset.lastUsableObservedAt, now, maxObservationAgeHours)}`}>{dataFreshnessLabel(resolveDisplayFreshness(asset.dataFreshness, asset.lastUsableObservedAt, now, maxObservationAgeHours))}</span>
+                  <div className="panel-caption" style={{ marginTop: 6 }}>{formatObservationCapture(asset.lastUsableObservedAt)}</div>
                 </td>
                 <td><span className={`status-badge ${asset.processingStatus}`}>{asset.processingStatus}</span></td>
                 <td className="panel-caption">{formatDate(asset.lastProcessedAt)}</td>
