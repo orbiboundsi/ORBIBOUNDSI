@@ -24,6 +24,8 @@ const asset: MonitoredAsset = {
   alert_threshold: 75,
   last_processed_at: '2026-12-04T02:00:00Z',
   last_scene_id: 'scene-current',
+  data_freshness: 'current',
+  last_usable_observed_at: '2026-12-04T00:00:00Z',
   last_error_at: null,
   last_error_message: null,
   created_at: '2026-11-01T00:00:00Z',
@@ -67,10 +69,18 @@ const alertRow: AlertHistory = {
   explanation: 'Significant decline in crop health detected. NDVI decreased 15.0% from the clean-image baseline, while NDRE decreased 10.0%.',
   dedupe_key: 'asset-1:scene-current:75',
   triggered_at: '2026-12-04T02:00:00Z',
+  observation_date: '2026-12-04',
+  observed_at: '2026-12-04T00:00:00Z',
   webhook_delivered: true,
+  webhook_delivered_at: '2026-12-04T02:00:00Z',
   webhook_error: null,
   email_sent: true,
   email_error: null,
+  email_status: 'sent',
+  email_attempts: 1,
+  last_email_attempt_at: '2026-12-04T02:00:00Z',
+  email_sent_at: '2026-12-04T02:00:00Z',
+  email_message_id: 'message-1',
 };
 
 function build(overrides: Partial<BuildFarmEvidenceInput> = {}): ReturnType<typeof buildFarmEvidence> {

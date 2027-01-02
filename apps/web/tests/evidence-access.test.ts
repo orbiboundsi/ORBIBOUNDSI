@@ -16,6 +16,8 @@ const asset: MonitoredAsset = {
   alert_threshold: 75,
   last_processed_at: null,
   last_scene_id: null,
+  data_freshness: 'unavailable',
+  last_usable_observed_at: null,
   last_error_at: null,
   last_error_message: null,
   created_at: '2026-12-01T00:00:00Z',
