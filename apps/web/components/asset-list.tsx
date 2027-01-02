@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import Link from 'next/link';
 import type { AssetResponse, ApiErrorResponse } from '../lib/api';
 import { dataFreshnessLabel, DEFAULT_MAX_OBSERVATION_AGE_HOURS, formatObservationCapture, resolveDisplayFreshness } from '../lib/freshness';
 import { riskClass, riskLabel } from '../lib/risk';
@@ -102,7 +103,7 @@ export function AssetList(): React.ReactElement {
             {assets.map((asset) => (
               <tr key={asset.id}>
                 <td>
-                  <div className="asset-name">{asset.assetName}</div>
+                  <Link className="asset-name asset-link" href={`/assets/${asset.id}`}>{asset.assetName}</Link>
                   <span className="asset-id">{asset.id}</span>
                 </td>
                 <td>
