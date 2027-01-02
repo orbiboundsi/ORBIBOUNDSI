@@ -20,7 +20,7 @@ function directionLabel(index: IndexEvidence): string {
   return 'Unavailable';
 }
 
-function IndexCard({ index }: { index: IndexEvidence }): React.ReactElement {
+function IndexCard({ index, currentLabel }: { index: IndexEvidence; currentLabel: string }): React.ReactElement {
   const direction = index.direction ?? 'unavailable';
   return (
     <article className={`index-card index-${direction}`} data-testid={`index-${index.label.toLowerCase()}`}>
@@ -34,7 +34,7 @@ function IndexCard({ index }: { index: IndexEvidence }): React.ReactElement {
           <dd className="mono">{formatIndex(index.baseline)}</dd>
         </div>
         <div>
-          <dt>Current</dt>
+          <dt>{currentLabel}</dt>
           <dd className="mono">{formatIndex(index.current)}</dd>
         </div>
       </dl>
@@ -61,6 +61,13 @@ function FreshnessBlock({ evidence }: { evidence: FarmEvidence }): React.ReactEl
 
 export function FarmEvidenceView({ evidence }: { evidence: FarmEvidence }): React.ReactElement {
   const riskScore = evidence.state === 'ready' && evidence.riskScore !== null ? evidence.riskScore : null;
+  const freshnessIsCurrent = evidence.freshness === 'current';
+  const currentLabel = freshnessIsCurrent ? 'Current' : evidence.freshness === 'stale' ? 'Latest (stale)' : 'Latest (freshness unavailable)';
+  const indexCaption = freshnessIsCurrent
+    ? 'Current Sentinel-2 values compared with the clean-image baseline'
+    : evidence.freshness === 'stale'
+      ? 'Latest Sentinel-2 values from stale data compared with the clean-image baseline'
+      : 'Latest Sentinel-2 values with unavailable freshness compared with the clean-image baseline';
 
   return (
     <div className="farm-evidence">
@@ -129,13 +136,13 @@ export function FarmEvidenceView({ evidence }: { evidence: FarmEvidence }): Reac
             <div className="panel-header">
               <div>
                 <h2 id="indices-title" className="panel-title">Vegetation index evidence</h2>
-                <div className="panel-caption">Current Sentinel-2 values compared with the clean-image baseline</div>
+                <div className="panel-caption">{indexCaption}</div>
               </div>
               <span className="panel-caption mono">{evidence.baselineObservationCount.toString().padStart(2, '0')} BASELINE</span>
             </div>
             <div className="panel-body evidence-index-grid">
-              <IndexCard index={evidence.ndvi} />
-              <IndexCard index={evidence.ndre} />
+              <IndexCard index={evidence.ndvi} currentLabel={currentLabel} />
+              <IndexCard index={evidence.ndre} currentLabel={currentLabel} />
             </div>
           </section>
 
@@ -143,16 +150,21 @@ export function FarmEvidenceView({ evidence }: { evidence: FarmEvidence }): Reac
             <div className="panel-header">
               <div>
                 <h2 id="explanation-title" className="panel-title">Alert explanation</h2>
-                <div className="panel-caption">Plain-language reason behind the alert</div>
+                <div className="panel-caption">Plain-language reason behind the latest alert, with its own alert time</div>
               </div>
             </div>
             <div className="panel-body">
               {evidence.alert !== null ? (
                 <>
-                  <p className="evidence-explanation" data-testid="alert-explanation">{evidence.alert.explanation}</p>
-                  <p className="panel-caption mono">
-                    Scene {evidence.alert.sceneId} · Triggered {formatTimestamp(evidence.alert.triggeredAt)} · Threshold {evidence.alert.threshold.toFixed(1)}
+                  <p className="panel-caption mono" data-testid="alert-time">
+                    Alert time {formatTimestamp(evidence.alert.triggeredAt)} · Scene {evidence.alert.sceneId} · Threshold {evidence.alert.threshold.toFixed(1)}
                   </p>
+                  <p className="evidence-explanation" data-testid="alert-explanation">{evidence.alert.explanation}</p>
+                  {evidence.alertIsOlderThanCurrent ? (
+                    <p className="evidence-alert-note" data-testid="alert-older-note">
+                      This alert is older than the latest observation ({formatTimestamp(evidence.currentObservedAt)}). Its numbers describe the alert scene, not the latest values above.
+                    </p>
+                  ) : null}
                 </>
               ) : (
                 <p className="evidence-explanation-missing" data-testid="alert-explanation">No alert has been raised for this field yet. The latest evaluation did not confirm an alert.</p>

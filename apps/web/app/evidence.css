@@ -24,7 +24,8 @@
 .index-direction-down { color: var(--ob-red); border-color: #f26b6b55; }
 .index-direction-up { color: var(--ob-green); border-color: #52d49a55; }
 .index-direction-unchanged, .index-direction-unavailable { color: var(--ob-muted); }
-.evidence-explanation { margin: 0 0 12px; padding: 14px 16px; border: 1px solid var(--ob-border); border-left: 3px solid var(--ob-amber); border-radius: var(--ob-radius); background: var(--ob-canvas); line-height: 1.55; }
+.evidence-explanation { margin: 10px 0 12px; padding: 14px 16px; border: 1px solid var(--ob-border); border-left: 3px solid var(--ob-amber); border-radius: var(--ob-radius); background: var(--ob-canvas); line-height: 1.55; }
+.evidence-alert-note { margin: 0; padding: 10px 12px; border-left: 3px solid var(--ob-amber); border-radius: var(--ob-radius); background: var(--ob-canvas); color: var(--ob-text); line-height: 1.5; }
 .evidence-explanation-missing { margin: 0; color: var(--ob-muted); }
 .evidence-timeline { list-style: none; padding: 0; margin: 16px 0 0; }
 .evidence-timeline li { padding: 14px 0 14px 16px; border-left: 2px solid var(--ob-border); position: relative; }

@@ -35,23 +35,29 @@ export function FarmEvidence({ assetId }: { assetId: string }): React.ReactEleme
     };
   }, [assetId]);
 
-  if (loading) {
-    return (
-      <section className="panel" aria-busy="true">
-        <div className="loading-state">Loading farm evidence…</div>
-      </section>
-    );
-  }
-  if (error !== null || evidence === null) {
-    return (
-      <section className="panel" role="alert">
-        <div className="error-state">
-          <strong>Evidence feed unavailable</strong>
-          {error ?? 'Unable to load farm evidence'}
-        </div>
-      </section>
-    );
-  }
+  const announcement = loading
+    ? 'Loading farm evidence'
+    : error !== null || evidence === null
+      ? 'Evidence feed unavailable'
+      : 'Farm evidence loaded';
 
-  return <FarmEvidenceView evidence={evidence} />;
+  return (
+    <>
+      <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
+      {loading ? (
+        <section className="panel" aria-busy="true">
+          <div className="loading-state">Loading farm evidence…</div>
+        </section>
+      ) : error !== null || evidence === null ? (
+        <section className="panel" role="alert">
+          <div className="error-state">
+            <strong>Evidence feed unavailable</strong>
+            {error ?? 'Unable to load farm evidence'}
+          </div>
+        </section>
+      ) : (
+        <FarmEvidenceView evidence={evidence} />
+      )}
+    </>
+  );
 }
